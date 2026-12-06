@@ -1,9 +1,24 @@
 const esc = value => String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const page = (title,body) => '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+esc(title)+' · Design &amp; Build Studio</title><link rel="stylesheet" href="/hosted/home.css"></head><body><main><header><span>Design &amp; Build Studio</span></header>'+body+'</main></body></html>';
-export function signIn(register=false,error=''){
+export function landing(download){
+  return page('Open Studio','<h1>Design &amp; Build Studio</h1><p>Explore a building, edit its parts and plan the cost.</p><form action="/guest" method="post"><label>Start with<select name="model"><option value="shed">Shed example and estimate</option><option value="custom">Blank project</option></select></label><button>Open Studio</button></form><p>Your guest project is private to this browser for seven days. Create an account or sign in to keep it.</p><nav><a href="/login">Sign in</a>'+(download?'<a href="/download/windows">Download Studio for Windows</a>':'')+'</nav>');
+}
+export function guestBanner(until){
+  const end=new Date(until).toISOString().slice(0,16).replace('T',' ');
+  return '<aside class="hosted-guest" aria-label="Guest project"><span>Guest project · expires '+end+' UTC</span> <a href="/register">Keep this project</a></aside>';
+}
+export function guestProjects(row,until){
+  return page('Your guest project','<h1>Your guest project</h1>'+guestBanner(until)+'<p>Use this browser to return. Clearing its cookies removes your guest access.</p><article><h2>'+esc(row.name)+'</h2><nav><a class="action" href="/p/'+row.id+'/design/?mode=edit">Open design</a><a href="/p/'+row.id+'/">Budget</a><a href="/p/'+row.id+'/design/">Viewer</a></nav></article>');
+}
+export function signIn(register=false,error='',guest=false,separate=false){
+  if(guest){
+    const action=(register?'/register':'/login')+(separate?'?separate=1':'');
+    const title=register?'Keep your project':separate?'Sign in separately':'Sign in and keep your project';
+    return page(title,'<h1>'+title+'</h1><p>'+(separate?'Your guest work will stay in this browser until its expiry.':'Your current guest project will be saved in this account, with the same drawing, budget and address.')+'</p>'+(error?'<p role="alert">'+esc(error)+'</p>':'')+'<form action="'+action+'" method="post"><label>Email<input type="email" name="email" autocomplete="username" required></label><label>Password<input type="password" name="password" autocomplete="'+(register?'new-password':'current-password')+'" '+(register?'minlength="12" ':'')+'required></label><button>'+(register?'Create account and keep project':title)+'</button></form><nav><a href="'+(register?'/login':'/register')+'">'+(register?'Use an existing account':'Create an account')+'</a><a href="/guest-project">Return to guest project</a>'+(!register&&!separate?'<a href="/login?separate=1">Sign in without moving this project</a>':'')+'</nav>');
+  }
   return page(register?'Create your account':'Sign in','<h1>'+(register?'Create your account':'Sign in')+'</h1>'+(error?'<p role="alert">'+esc(error)+'</p>':'')+'<form method="post" action="'+(register?'/register':'/login')+'"><label>Email<input name="email" type="email" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="'+(register?'new-password':'current-password')+'" '+(register?'minlength="12" ':'')+'required></label>'+(register?'<label>Invitation code<input name="invite" required autocomplete="off"></label>':'')+'<button>'+(register?'Create account':'Sign in')+'</button></form><p><a href="'+(register?'/login':'/register')+'">'+(register?'Sign in to an existing account':'Use an invitation')+'</a></p>');
 }
 export function projects(rows,hasDownload){
   return page('Your Projects','<div class="top"><h1>Your Projects</h1><form method="post" action="/logout"><button class="secondary">Sign out</button></form></div><form class="create" method="post" action="/projects"><label>Project name<input name="name" maxlength="100" required></label><label>Start with<select name="model"><option value="custom">Blank project</option><option value="shed">Shed example and estimate</option></select></label><button>Create project</button></form>'+rows.map(p=>'<article><h2>'+esc(p.name)+'</h2><nav><a class="action" href="/p/'+p.id+'/design/?mode=edit">Open design</a><a href="/p/'+p.id+'/">Budget</a><a href="/p/'+p.id+'/design/">Viewer</a></nav></article>').join('')+(hasDownload?'<p><a href="/download/windows">Download Studio for Windows</a></p>':''));
 }
-export function failure(message){return page('Studio', '<h1>Studio</h1><p role="alert">'+esc(message)+'</p><a href="/projects">Your Projects</a>');}
+export function failure(message){return page('Studio', '<h1>Studio</h1><p role="alert">'+esc(message)+'</p><nav><a href="/">Open Studio</a><a href="/login">Sign in</a></nav>');}

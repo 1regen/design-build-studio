@@ -1,1 +1,3 @@
 #project-files,#copy-card,#copy-quote,.connection-setup,.reader-guidance .reader-info:empty{display:none!important}
+.hosted-guest{display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:.4rem 1rem;padding:.35rem .8rem;background:#e5eee5;color:#203e32;font: .875rem/1.4 system-ui,sans-serif}
+.hosted-guest a{color:#174c3c;font-weight:650}

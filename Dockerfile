@@ -7,7 +7,8 @@ FROM node:24-bookworm-slim
 WORKDIR /app
 COPY --from=assets /build/runtime /app/runtime
 COPY hosted/ /app/hosted/
+COPY release.json traffic-budget.mjs /app/
 COPY start.sh /app/start.sh
 RUN command -v setpriv
-ENV NODE_ENV=production STUDIO_PUBLIC_RUNTIME=/app/runtime STUDIO_HOSTED_DATA=/var/data/studio
+ENV NODE_ENV=production STUDIO_PUBLIC_RUNTIME=/app/runtime STUDIO_HOSTED_DATA=/var/data/studio STUDIO_RELEASE_RECORD=/app/release.json STUDIO_TRAFFIC_MODULE=/app/traffic-budget.mjs
 CMD ["sh", "/app/start.sh"]

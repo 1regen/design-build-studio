@@ -1,28 +1,38 @@
 import {fork} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {readFileSync, statSync} from 'node:fs';
-import {join} from 'node:path';
+import {readFileSync,statSync,statfsSync,existsSync,readdirSync} from 'node:fs';
+import {join,isAbsolute,relative,sep} from 'node:path';
+import {realpathSync} from 'node:fs';
 import {Problem} from './accounts.mjs';
 
 export function publicRuntime(root) {
   // These three independent markers distinguish the curated example from the private Shed release.
-  for(const [path,sha] of Object.entries({
-    'budget/seed.json':'2b16d80759ed170ec03922e9565fe01e643c4293e97cb7aa858095b37099cccc',
-    'studio/assembly-atlas/inventory.json':'de8d254f152a891c10c9a656bd741fcef2e6a36e455af9d472668414c5ff6860',
-    'studio/assembly-atlas/catalogue.json':'85b97b8adf94766366e8177cfd0b4e53fdd85d291eaf73572b45a958d6d1689e'
-  })){
-    if(createHash('sha256').update(readFileSync(join(root,path))).digest('hex')!==sha)throw Error('Unrecognized public content: '+path);
+  let expected={
+    seed:'2b16d80759ed170ec03922e9565fe01e643c4293e97cb7aa858095b37099cccc',
+    inventory:'de8d254f152a891c10c9a656bd741fcef2e6a36e455af9d472668414c5ff6860',
+    catalogue:'85b97b8adf94766366e8177cfd0b4e53fdd85d291eaf73572b45a958d6d1689e'
+  };
+  const record=process.env.STUDIO_RELEASE_RECORD;
+  if(record){
+    if(!isAbsolute(record))throw Error('Choose an absolute release record path.');
+    const rel=relative(realpathSync(root),realpathSync(record));
+    if(!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+sep))throw Error('Keep the trusted release record outside the runtime.');
+    expected=JSON.parse(readFileSync(record,'utf8')).publicContent;
+  }
+  for(const [key,path] of Object.entries({seed:'budget/seed.json',inventory:'studio/assembly-atlas/inventory.json',catalogue:'studio/assembly-atlas/catalogue.json'})){
+    if(!/^[a-f0-9]{64}$/.test(expected?.[key]||'')||createHash('sha256').update(readFileSync(join(root,path))).digest('hex')!==expected[key])throw Error('Unrecognized public content: '+path);
   }
 }
 export function projectServices(root,data) {
-  const active=new Map(),limit=4;
+  const active=new Map(),limit=Number(process.env.STUDIO_MAX_PROJECT_SERVICES||3);
+  if(!Number.isInteger(limit)||limit<1||limit>4)throw Error('Choose 1–4 project services.');
   function start(project) {
     const folder=join(data,'projects',project.id);
     const env={NODE_ENV:'production',SHED_BUDGET_PORT:'0',STUDIO_PROJECT_DIR:folder,
       STUDIO_PROJECT_ID:project.model==='shed'?'shed':project.id, STUDIO_PROJECT_NAME:project.name,
       STUDIO_WORKSPACE_ID:project.id,STUDIO_WORKSPACE_NAME:project.name,STUDIO_HUB_PORT:'1'};
     if(process.env.SystemRoot)env.SystemRoot=process.env.SystemRoot;
-    const child=fork(new URL('./child.mjs',import.meta.url),[join(root,'budget/server.mjs')],{cwd:root,env,silent:true,windowsHide:true,execArgv:[]});
+    const child=fork(new URL('./child.mjs',import.meta.url),[join(root,'budget/server.mjs')],{cwd:root,env,silent:true,windowsHide:true,execArgv:['--max-old-space-size=192']});
     const service={child,users:0,touched:Date.now(),ready:null};
     service.ready=new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{child.kill();reject(new Problem(503,'Project startup timed out.'));},45000);
@@ -45,14 +55,22 @@ export function projectServices(root,data) {
       let svc=active.get(project.id);
       if(!svc){
         if(active.size>=limit){
-          const idle=[...active].filter(([,s])=>!s.users&&Date.now()-s.touched>10000).sort((a,b)=>a[1].touched-b[1].touched)[0];
+          const idle=[...active].filter(([,s])=>!s.users&&Date.now()-s.touched>1000).sort((a,b)=>a[1].touched-b[1].touched)[0];
           if(!idle)throw new Problem(503,'Studio is busy. Try opening the project again shortly.');
           retire(...idle);
         }
+        if(!existsSync(join(data,'projects',project.id,'project.sqlite')))checkSpace(data,project.id,project.guest);
         svc=start(project);
       }
       svc.users++;
       try{return await run(await svc.ready);}finally{svc.users--;svc.touched=Date.now();}
+    },
+    async release(id){
+      const service=active.get(id);
+      if(!service)return true;
+      if(service.users)return false;
+      const stopped=new Promise(done=>service.child.once('exit',done));
+      retire(id,service);await stopped;return true;
     },
     close(){clearInterval(cleanup);for(const [id,s] of active)retire(id,s);}
   };
@@ -99,3 +117,17 @@ export function browserAsset(path,type,raw,id,draftScope){
 }
 
 export function diskSize(path){try{return statSync(path).size;}catch(error){if(error.code==='ENOENT')return 0;throw error;}}
+
+const mib=1024*1024;
+function sqliteSize(base){return diskSize(base)+diskSize(base+'-wal')+diskSize(base+'-shm');}
+export function checkSpace(data,id,guest,bytes=0){
+  const volume=statfsSync(data),free=volume.bavail*volume.bsize;
+  const parent=join(data,'projects'),projectSize=sqliteSize(join(parent,id,'project.sqlite'));
+  if(projectSize+bytes>(guest?16:192)*mib)throw new Problem(507,guest?'This guest project is full. Keep it in an account to continue.':'This project has reached its storage allowance.');
+  if(free<768*mib+bytes)throw new Problem(507,'Studio storage is low. Please try saving later.');
+  let used=sqliteSize(join(data,'accounts.sqlite'));
+  if(existsSync(parent))for(const entry of readdirSync(parent,{withFileTypes:true})){
+    if(entry.isDirectory())used+=sqliteSize(join(parent,entry.name,'project.sqlite'));
+  }
+  if(used+bytes>3*1024*mib)throw new Problem(507,'Studio storage is full. Existing projects can still open.');
+}

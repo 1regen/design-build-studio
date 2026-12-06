@@ -2,10 +2,11 @@ services:
   - type: web
     name: one-regeneration-design-build-studio
     runtime: docker
-    plan: standard
+    plan: starter
     region: oregon
     numInstances: 1
-    autoDeployTrigger: off
+    branch: production
+    autoDeployTrigger: commit
     healthCheckPath: /healthz
     domains:
       - studio.oneregeneration.life
@@ -14,7 +15,7 @@ services:
       mountPath: /var/data
       sizeGB: 5
     envVars:
-      - key: STUDIO_INITIAL_INVITE_HASHES
-        sync: false
-      - key: STUDIO_DOWNLOAD_URL
-        value: https://github.com/1regen/design-build-studio/releases/download/2026-12-06.consolidation.1/Design-and-Build-Studio-2026-12-06.consolidation.1-Windows-x64.zip
+      - key: STUDIO_MAX_PROJECT_SERVICES
+        value: "2"
+      - key: STUDIO_TRAFFIC_BYTES
+        value: "25000000000"
