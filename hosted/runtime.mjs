@@ -89,6 +89,7 @@ export function browserAsset(path,type,raw,id,draftScope){
       .replace("const chosen=localStorage.getItem('studio.reader');","const chosen='offline';")
       .replace("reader.querySelector('[value=connected]').disabled=!j.connected;","")
       .replace('<option value="offline">Offline</option>','<option value="offline">Built-in project reader</option>')
+      .replace('Offline reads your message and written brief. Choose a connected reader to interpret the drawing.','The built-in reader uses your message and written brief. Open Sheets to review and mark a PNG.')
       .replace('Reads this project on this computer.','Reads this private project.')
       .replace('const draftKey=\'studio.unsent.\'+StudioProject.id;', 'const draftKey='+JSON.stringify('studio.hosted.draft.'+draftScope+'.'+id)+';');
   }

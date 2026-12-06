@@ -12,4 +12,6 @@ Open **User guide** for the drawing and estimating workflows. In a project's **M
 
 The hosted edition uses the same reviewed runtime as the Windows release. The operator provides invitations for private project editing. Keep the invitation and your sign-in details private.
 
+The hosted gateway version is `2026-12-06.hosted.1`. Its pre-deployment rehearsal used two accounts and three projects. Both users edited drawings and estimates, reopened their work after a server restart, and could access only their own projects. The hosted drawing rehearsal also verified a manual correction through its preview, application and reopening. A running service reports its gateway version at `/healthz`.
+
 The Render Blueprint provisions one web service with a 5 GB persistent disk. The first deployment uses the assigned Render URL. After custom-domain DNS and TLS verification, set `STUDIO_ORIGIN` to the exact HTTPS origin used by testers. The image build verifies the release archive and its manifest before extracting the runtime. The service reads `STUDIO_PUBLIC_RUNTIME` and saves project and account data under `STUDIO_HOSTED_DATA`. Check `/healthz` after deployment. An operator can run `sh /app/start.sh --invite` from the service shell to issue an invitation.

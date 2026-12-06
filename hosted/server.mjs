@@ -40,7 +40,7 @@ const server=createServer(async(req,res)=>{
   for(const [k,v] of Object.entries({'Cache-Control':'private, no-store','Referrer-Policy':'same-origin','X-Content-Type-Options':'nosniff','Cross-Origin-Resource-Policy':'same-origin','Content-Security-Policy':publicPolicy}))res.setHeader(k,v);
   try{
     const u=new URL(req.url,origin),method=req.method,reading=method==='GET'||method==='HEAD';
-    if(u.pathname==='/healthz'&&reading)return reply(200,'application/json','{"status":"ok"}');
+    if(u.pathname==='/healthz'&&reading)return reply(200,'application/json','{"status":"ok","gateway":"2026-12-06.hosted.1"}');
     if(req.headers.host!==origin.host||u.origin!==origin.origin)throw new Problem(421,'Use the configured Studio address.');
     if(!reading&&req.headers.origin!==origin.origin)throw new Problem(403,'Use this Studio to make changes.');
     if(u.pathname==='/download/windows'&&reading){
@@ -76,7 +76,7 @@ const server=createServer(async(req,res)=>{
     const path=scoped[2];
     if(path==='/projects'&&reading)return redirect('/projects');
     if(path==='/api/copy-sources'&&reading)return reply(200,'application/json','[]');
-    if(path==='/api/dialogue/reader'&&reading)return reply(200,'application/json','{"available":false,"modes":{},"message":"Desktop reader packs are available in the Windows edition."}');
+    if(path==='/api/dialogue/reader'&&reading)return reply(200,'application/json','{"fast":false,"handwriting":false,"visual":false,"precedent":false}');
     if(!permitted(path,method))throw new Problem(404,'This operation is unavailable in the hosted edition.');
     let body;
     if(!reading){
@@ -124,5 +124,13 @@ const server=createServer(async(req,res)=>{
 });
 server.requestTimeout=60000;server.headersTimeout=15000;
 server.listen(Number(process.env.PORT||origin.port||3000),local?'127.0.0.1':'0.0.0.0',()=>console.log('Hosted Studio ready'));
-function close(){server.close(()=>{services.close();accounts.close();process.exit(0);});server.closeIdleConnections();}
+let stopping=false;
+function close(){
+  if(stopping)return;
+  stopping=true;
+  const deadline=setTimeout(()=>server.closeAllConnections(),10000);
+  deadline.unref();
+  server.close(()=>{clearTimeout(deadline);services.close();accounts.close();process.exit(0);});
+  server.closeIdleConnections();
+}
 process.once('SIGTERM',close);process.once('SIGINT',close);process.on('message',m=>{if(m==='shutdown')close();});
