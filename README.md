@@ -1,2 +1,15 @@
-# design-build-studio
-Design &amp; Build Studio public beta for Windows and private online project editing.
+# Design & Build Studio beta
+
+Design a building, work through an estimate and keep the drawings, measurements and decisions together. Start with the supplied Shed example or create a blank project.
+
+## Windows
+
+Download the Windows x64 ZIP from [Releases](../../releases). Extract the entire ZIP and double-click **Start Design Studio.cmd**. Your Projects opens in your default browser. The download includes Node.js, the Studio tools, the example model and estimate, and the teaching studies.
+
+Open **User guide** for the drawing and estimating workflows. In a project's **More options**, choose **Send editable copy** to move your work, or **Create read-only review** to share selected results. The project tools and included references work offline. Accelerated drawing reading needs separately installed packs. Online AI depends on the reader and account configured for that device.
+
+## Hosted beta
+
+The hosted edition uses the same reviewed runtime as the Windows release. The operator provides invitations for private project editing. Keep the invitation and your sign-in details private.
+
+The Render Blueprint provisions one web service with a 5 GB persistent disk. Set `STUDIO_ORIGIN` to the exact HTTPS origin used by testers. The image build verifies the release archive and its manifest before extracting the runtime. The service reads `STUDIO_PUBLIC_RUNTIME` and saves project and account data under `STUDIO_HOSTED_DATA`. Check `/healthz` after deployment. An operator can run `node hosted/server.mjs --invite` from the service shell to issue an invitation.
