@@ -11,4 +11,5 @@ COPY release.json traffic-budget.mjs /app/
 COPY start.sh /app/start.sh
 RUN command -v setpriv
 ENV NODE_ENV=production STUDIO_PUBLIC_RUNTIME=/app/runtime STUDIO_HOSTED_DATA=/var/data/studio STUDIO_RELEASE_RECORD=/app/release.json STUDIO_TRAFFIC_MODULE=/app/traffic-budget.mjs
+ENV STUDIO_PUBLIC_ALIAS=https://studio.oneregeneration.life
 CMD ["sh", "/app/start.sh"]

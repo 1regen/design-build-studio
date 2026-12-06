@@ -12,6 +12,14 @@ import {signIn,projects,failure,landing,guestProjects,guestBanner} from './pages
 const origin=new URL(process.env.STUDIO_ORIGIN||process.env.RENDER_EXTERNAL_URL||'http://127.0.0.1:3000');
 const local=origin.protocol==='http:'&&['127.0.0.1','localhost'].includes(origin.hostname);
 if((!local&&origin.protocol!=='https:')||origin.username||origin.password||origin.origin!==origin.href.replace(/\/$/,''))throw Error('Choose one HTTPS origin, or HTTP on loopback.');
+const originsByHost=new Map([[origin.host,origin]]);
+if(process.env.STUDIO_PUBLIC_ALIAS){
+  const setting=process.env.STUDIO_PUBLIC_ALIAS,alias=new URL(setting);
+  if(alias.protocol!=='https:'||alias.hostname.includes('*')||
+      (setting!==alias.origin&&setting!==alias.origin+'/')||
+      (alias.host===origin.host&&alias.origin!==origin.origin))throw Error('Choose one exact HTTPS origin for STUDIO_PUBLIC_ALIAS.');
+  originsByHost.set(alias.host,alias);
+}
 const root=process.env.STUDIO_PUBLIC_RUNTIME,data=process.env.STUDIO_HOSTED_DATA;
 if(!root||!data||!isAbsolute(root)||!isAbsolute(data))throw Error('Set absolute STUDIO_PUBLIC_RUNTIME and STUDIO_HOSTED_DATA directories.');
 const inside=(a,b)=>{const r=relative(resolve(a),resolve(b));return r===''||(!isAbsolute(r)&&r!=='..'&&!r.startsWith('..'+sep));};
@@ -22,7 +30,7 @@ accounts.bootstrap(process.env.STUDIO_INITIAL_INVITE_HASHES);
 if(process.argv.includes('--invite')){console.log(accounts.invite());accounts.close();process.exit(0);}
 const {releaseInfo}=await import(pathToFileURL(join(root,'studio/release.mjs')));
 const commit=process.env.RENDER_GIT_COMMIT;
-const health=JSON.stringify({status:'ok',gateway:'2026-12-06.guest.1',studioRelease:releaseInfo.studioRelease,
+const health=JSON.stringify({status:'ok',gateway:'2026-12-06.guest.2',studioRelease:releaseInfo.studioRelease,
   ...(/^[a-f0-9]{7,64}$/i.test(commit||'')?{gitCommit:commit}:{})});
 let trafficGate;
 if(process.env.STUDIO_TRAFFIC_MODULE){
@@ -35,9 +43,6 @@ const zip=process.env.STUDIO_WINDOWS_ZIP;
 const releaseLink=process.env.STUDIO_DOWNLOAD_URL ? new URL(process.env.STUDIO_DOWNLOAD_URL) : null;
 if(releaseLink&&(releaseLink.protocol!=='https:'||releaseLink.hostname!=='github.com'||releaseLink.port||releaseLink.username||releaseLink.password||releaseLink.search||releaseLink.hash||!/^\/[\w.-]+\/[\w.-]+\/releases\/download\/[\w.-]+\/[\w.-]+\.zip$/i.test(releaseLink.pathname)))throw Error('Choose the HTTPS URL of the pinned GitHub Release ZIP.');
 if(zip&&(!isAbsolute(zip)||!zip.toLowerCase().endsWith('.zip')||!statSync(zip).isFile()))throw Error('STUDIO_WINDOWS_ZIP must be an absolute path to the approved ZIP.');
-const cookies=local?'studio_local':'__Host-studio';
-const guestCookie=cookies+'-guest';
-const cookie=(value,age,name=cookies)=>name+'='+value+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+age+(local?'':'; Secure');
 const publicFiles=new Map(['home.css','workspace.css','workspace.js'].map(name=>['/hosted/'+name,{type:name.endsWith('css')?'text/css':'text/javascript',bytes:readFileSync(new URL(name,import.meta.url))}]));
 const cap=12*1024*1024;
 async function readBody(req,max){
@@ -75,10 +80,14 @@ const server=createServer(async(req,res)=>{
   const redirect=(url,headers={})=>reply(303,'text/plain','',{Location:url,...headers});
   for(const [k,v] of Object.entries({'Cache-Control':'private, no-store','Referrer-Policy':'same-origin','X-Content-Type-Options':'nosniff','Cross-Origin-Resource-Policy':'same-origin','Content-Security-Policy':publicPolicy}))res.setHeader(k,v);
   try{
-    const u=new URL(req.url,origin),method=req.method,reading=method==='GET'||method==='HEAD';
+    const authority=originsByHost.get(req.headers.host?.toLowerCase());
+    if(!authority)throw new Problem(421,'Use a configured Studio address.');
+    const u=new URL(req.url,authority),method=req.method,reading=method==='GET'||method==='HEAD';
+    if(u.origin!==authority.origin)throw new Problem(421,'Use a configured Studio address.');
     if(u.pathname==='/healthz'&&reading)return reply(200,'application/json',health);
-    if(req.headers.host!==origin.host||u.origin!==origin.origin)throw new Problem(421,'Use the configured Studio address.');
-    if(!reading&&req.headers.origin!==origin.origin)throw new Problem(403,'Use this Studio to make changes.');
+    if(!reading&&req.headers.origin!==authority.origin)throw new Problem(403,'Use this Studio to make changes.');
+    const secure=authority.protocol==='https:',cookies=secure?'__Host-studio':'studio_local',guestCookie=cookies+'-guest';
+    const cookie=(value,age,name=cookies)=>name+'='+value+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+age+(secure?'; Secure':'');
     if(trafficGate&&await trafficGate(req,res))return;
     if(u.pathname==='/download/windows'&&reading){
       if(releaseLink)return redirect(releaseLink.href);
