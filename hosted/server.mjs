@@ -1,5 +1,6 @@
+import {browserLocalDashboard,browserLocalEditor} from './browser-local-page.mjs';
 import {createServer} from 'node:http';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {createReadStream,existsSync,mkdirSync,readFileSync,statSync} from 'node:fs';
 import {isAbsolute,join,resolve,relative,sep} from 'node:path';
@@ -9,7 +10,11 @@ import {pipeline} from 'node:stream/promises';
 import {pathToFileURL} from 'node:url';
 import {openAccounts,Problem} from './accounts.mjs';
 import {publicRuntime,projectServices,permitted,browserAsset,checkSpace} from './runtime.mjs';
-import {signIn,projects,failure,landing,guestProjects,guestBanner,storagePage,adminPage} from './pages.mjs';
+import {signIn,projects,failure,landing,guestProjects,guestBanner,storagePage,adminPage,modelSettingsPage} from './pages.mjs';
+import {deviceRoutes} from './device-routes.mjs';
+import {projectStorage} from './project-storage.mjs';
+import {hostedProviders} from './provider-bridge.mjs';
+import {openBrowserProject,requireReopenable} from './browser-projects.mjs';
 
 const origin=new URL(process.env.STUDIO_ORIGIN||process.env.RENDER_EXTERNAL_URL||'http://127.0.0.1:3000');
 const local=origin.protocol==='http:'&&['127.0.0.1','localhost'].includes(origin.hostname);
@@ -27,7 +32,9 @@ if(!root||!data||!isAbsolute(root)||!isAbsolute(data))throw Error('Set absolute 
 const inside=(a,b)=>{const r=relative(resolve(a),resolve(b));return r===''||(!isAbsolute(r)&&r!=='..'&&!r.startsWith('..'+sep));};
 if(inside(root,data)||inside(data,root))throw Error('Keep hosted data and public application files in separate directories.');
 publicRuntime(root);mkdirSync(data,{recursive:true,mode:0o700});
-const accounts=openAccounts(data),services=projectServices(root,data);
+const accounts=openAccounts(data);
+let providers;
+const services=projectServices(root,data,project=>providers?.register(project));
 accounts.bootstrap(process.env.STUDIO_INITIAL_INVITE_HASHES);
 if(process.argv.includes('--invite')){console.log(accounts.invite());accounts.close();process.exit(0);}
 if(process.argv.includes('--invite-first-admin')){
@@ -40,8 +47,13 @@ const {guideAssets}=await import(pathToFileURL(join(root,'studio/guide/assets.mj
 const {referenceAsset}=await import(pathToFileURL(join(root,'studio/guide/reference-assets.mjs')));
 const homePath=join(root,'studio','home.html');
 const sharedHome=existsSync(homePath)&&Object.hasOwn(guideAssets,'/guide/studio-home.css')?readFileSync(homePath,'utf8'):null;
+const startPath=join(root,'studio','start-project.html');
+const startPage=existsSync(startPath)?readFileSync(startPath,'utf8').replace('data-studio-delivery="windows"','data-studio-delivery="hosted"'):null;
+const {intakeBytes,mergeSources}=await import(pathToFileURL(join(root,'studio','dialogue','files.mjs')));
 const componentPath=join(root,'budget','standalone-catalogue.mjs');
 const standaloneCatalogue=existsSync(componentPath)?(await import(pathToFileURL(componentPath))).serveComponentCatalogue:null;
+const libraryJournalFile=join(root,'studio','dialogue','library-conversation-store.mjs');
+let libraryJournalDb,libraryJournal;
 let publicAtlas;
 async function atlasAsset(path){
   if(!path.startsWith('/assemblies/atlas/'))return null;
@@ -67,6 +79,7 @@ function homePage(download,account,cloud,guest){
   return html;
 }
 const {fingerprint,inspectTransfer,makeTransfer,stageProject}=await import(pathToFileURL(join(root,'studio/project-transfer.mjs')));
+const storage=projectStorage({accounts,services,data,checkSpace,inspectTransfer,stageProject,makeTransfer,fingerprint});
 const savedService=join(root,'studio','assembly-atlas','saved-service.mjs');
 let assemblyDb,assemblyLibrary,assemblyLimit,assemblyUpload=false;
 if(existsSync(savedService)){
@@ -77,8 +90,45 @@ if(existsSync(savedService)){
   assemblyDb.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
   assemblyLibrary=openAssemblyLibrary(assemblyDb);
 }
+if(standaloneCatalogue&&assemblyLibrary&&existsSync(libraryJournalFile)){
+  const {openLibraryConversations}=await import(pathToFileURL(libraryJournalFile));
+  libraryJournalDb=new DatabaseSync(join(data,'library-dialogue.sqlite'));
+  const authorized=owner=>{
+    const access=accounts.access(owner),info=accounts.guestInfo(owner);
+    if(!(access.cloud&&!access.disabled)&&!(info?.until>Date.now()))throw new Problem(403,'Library access changed.');
+  };
+  const privateComponents=(owner,input)=>{
+    authorized(owner);
+    const url=new URL('/components/catalogue.json',origin);
+    return standaloneCatalogue(new Request(url,input&&{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(input)}),
+      {directory:join(data,'account-libraries',owner),editable:true});
+  };
+  const privateAssemblies=(owner,input)=>{
+    authorized(owner);
+    return assemblyLibrary(new Request(new URL('/api/assembly-library',origin),
+      input&&{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(input)}),owner);
+  };
+  libraryJournal=openLibraryConversations(libraryJournalDb,{
+    readCatalogue:async owner=>(await privateComponents(owner)).json(),
+    readAssemblies:async owner=>(await (await privateAssemblies(owner)).json()).assemblies,
+    resolveAssembly:async(owner,id)=>{
+      const all=(await (await privateAssemblies(owner)).json()).assemblies;
+      if(all.some(row=>row.id===id))return all.find(row=>row.id===id);
+      if(!/^[a-z0-9-]{1,100}$/.test(id)||id.startsWith('saved-'))return null;
+      const raw=await atlasAsset('/assemblies/atlas/catalogue.json');
+      const atlas=JSON.parse(raw.body),study=atlas.studies.find(entry=>entry.id===id);
+      if(!study)return null;
+      const destination='saved-override-'+id;
+      return {...(all.find(entry=>entry.id===destination)||{id:destination,name:study.name,description:study.what||'',
+        categoryIds:study.categoryIds,components:study.componentIds.map(key=>atlas.components.find(item=>item.id===key)?.name).filter(Boolean),
+        sources:[],geometry:null,revision:0}),originalId:id};
+    },
+    saveCatalogue:(owner,input)=>{checkSpace(data,'new',Boolean(accounts.guestInfo(owner)));return privateComponents(owner,input);},
+    saveAssembly:(owner,input)=>{checkSpace(data,'new',Boolean(accounts.guestInfo(owner)));return privateAssemblies(owner,input);}
+  });
+}
 const commit=process.env.RENDER_GIT_COMMIT;
-const health=JSON.stringify({status:'ok',gateway:'2026-12-08.storage.2',studioRelease:releaseInfo.studioRelease,
+const health=JSON.stringify({status:'ok',gateway:'2026-12-08.storage.3',studioRelease:releaseInfo.studioRelease,
   ...(/^[a-f0-9]{7,64}$/i.test(commit||'')?{gitCommit:commit}:{})});
 let trafficGate;
 if(process.env.STUDIO_TRAFFIC_MODULE){
@@ -91,17 +141,28 @@ const zip=process.env.STUDIO_WINDOWS_ZIP;
 const releaseLink=process.env.STUDIO_DOWNLOAD_URL ? new URL(process.env.STUDIO_DOWNLOAD_URL) : null;
 if(releaseLink&&(releaseLink.protocol!=='https:'||releaseLink.hostname!=='github.com'||releaseLink.port||releaseLink.username||releaseLink.password||releaseLink.search||releaseLink.hash||!/^\/[\w.-]+\/[\w.-]+\/releases\/download\/[\w.-]+\/[\w.-]+\.zip$/i.test(releaseLink.pathname)))throw Error('Choose the HTTPS URL of the pinned GitHub Release ZIP.');
 if(zip&&(!isAbsolute(zip)||!zip.toLowerCase().endsWith('.zip')||!statSync(zip).isFile()))throw Error('STUDIO_WINDOWS_ZIP must be an absolute path to the approved ZIP.');
-const publicFiles=new Map(['home.css','workspace.css','workspace.js'].map(name=>['/hosted/'+name,{type:name.endsWith('css')?'text/css':'text/javascript',bytes:readFileSync(new URL(name,import.meta.url))}]));
+const publicFiles=new Map(['home.css','workspace.css','workspace.js','browser-local.js'].map(name=>['/hosted/'+name,{type:name.endsWith('css')?'text/css':'text/javascript',bytes:readFileSync(new URL(name,import.meta.url))}]));
 for(const name of ['studio-shell.js','studio-shell.css']){
   const path=join(root,'studio','guide',name);
   if(existsSync(path))publicFiles.set('/guide/'+name,{type:name.endsWith('.css')?'text/css':'text/javascript',bytes:readFileSync(path)});
 }
+const componentSyncPath=join(root,'budget','component-sync.mjs');
+const componentSync=existsSync(componentSyncPath)?await import(pathToFileURL(componentSyncPath)):null;
 const cap=12*1024*1024;
 async function readBody(req,max){
   if(Number(req.headers['content-length'])>max)throw new Problem(413,'This request is too large.');
   const chunks=[];let n=0;
   for await(const chunk of req.iterator({destroyOnReturn:false})){n+=chunk.length;if(n>max)throw new Problem(413,'This request is too large.');chunks.push(chunk);}
   return Buffer.concat(chunks);
+}
+const adapterFile=join(root,'studio','personal-provider.mjs');
+if(existsSync(adapterFile)){
+  const key=process.env.STUDIO_PROVIDER_VAULT_KEY;
+  if(key&&!/^[a-f0-9]{64}$/i.test(key))throw Error('Set a 32-byte hosted provider vault key in hexadecimal.');
+  const operatorKey=process.env.STUDIO_OPERATOR_OPENAI_API_KEY;
+  const operator=operatorKey?{key:operatorKey,model:process.env.STUDIO_OPERATOR_MODEL||'gpt-5-mini',
+    limit:{account:Number(process.env.STUDIO_OPERATOR_ACCOUNT_READINGS||10),total:Number(process.env.STUDIO_OPERATOR_TOTAL_READINGS||100)}}:null;
+  providers=await hostedProviders({accounts,adapter:await import(pathToFileURL(adapterFile)),readBody,masterKey:key&&Buffer.from(key,'hex'),operator});
 }
 const publicPolicy="default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 let sweeping=false;
@@ -113,7 +174,7 @@ async function sweep(){
       if(!/^[a-f0-9-]{36}$/.test(id)||!await services.release(id))continue;
       const folder=join(data,'projects',id);
       try{
-        for(const file of ['project.sqlite','project.sqlite-wal','project.sqlite-shm','project.sqlite-journal']){
+        for(const file of ['project.sqlite','component-catalogue.sqlite'].flatMap(db=>['','-wal','-shm','-journal'].map(suffix=>db+suffix))){
           await unlink(join(folder,file)).catch(e=>{if(e.code!=='ENOENT')throw e;});
         }
         await rmdir(folder).catch(e=>{if(e.code!=='ENOENT')throw e;});
@@ -126,9 +187,55 @@ await sweep();
 const sweepTimer=setInterval(()=>sweep().catch(()=>console.error('Guest expiry check deferred')),60000);
 sweepTimer.unref();
 const writing=new Set();
+async function saving(owner,operation){
+  if(writing.size>=4||writing.has(owner))throw new Problem(429,'Another save is in progress. Try again shortly.');
+  writing.add(owner);
+  try{return await operation();}finally{writing.delete(owner);}
+}
+async function deviceLibrary({path,method,principal,guard,request,url}){
+  if(!['GET','POST'].includes(method))throw new Problem(405,'Use a library sync operation.');
+  const owner=principal.owner;
+  const perform=async()=>{
+    guard();
+    if(path==='components'&&componentSync){
+      let patch;
+      if(method==='POST'){
+        if(request.headers['content-type']!=='application/json')throw new Problem(415,'Choose a component sync change.');
+        const bytes=await readBody(request,24*1024*1024);
+        try{patch=JSON.parse(bytes);}catch{throw new Problem(400,'Invalid component sync change.');}
+        checkSpace(data,'new',false,bytes.length);
+      }
+      guard();
+      const directory=join(data,'account-libraries',owner);
+      mkdirSync(directory,{recursive:true,mode:0o700});
+      const scope=componentSync.componentSyncScope(url.origin,owner);
+      const catalogue=componentSync.openComponentSync(join(directory,'component-catalogue.sqlite'),scope);
+      try{return Response.json(method==='GET'?catalogue.read():catalogue.applyPatch(patch));}
+      finally{catalogue.close();}
+    }
+    if(path==='assemblies'&&assemblyLibrary){
+      if(method==='GET')return assemblyLibrary(new Request(new URL('/api/assembly-library'+url.search,url)),owner);
+      if(assemblyUpload)throw new Problem(429,'Another library save is in progress. Try again shortly.');
+      if(request.headers['content-type']!=='application/json')throw new Problem(415,'Choose an assembly sync change.');
+      assemblyUpload=true;
+      try{
+        const bytes=await readBody(request,assemblyLimit);
+        checkSpace(data,'new',false,bytes.length);guard();
+        return await assemblyLibrary(new Request(new URL('/api/assembly-library',url),{method,headers:{'content-type':'application/json'},body:bytes}),owner);
+      }finally{assemblyUpload=false;}
+    }
+    throw new Problem(404,'Private library operation unavailable.');
+  };
+  return method==='POST'?saving(owner,perform):perform();
+}
+const handleDevice=deviceRoutes({devices:accounts.devices,libraries:deviceLibrary,readBody,uploadLimit:cap,storage:{...storage,
+  create:(owner,...args)=>saving(owner,()=>storage.create(owner,...args)),
+  update:(owner,...args)=>saving(owner,()=>storage.update(owner,...args))
+}});
 const server=createServer(async(req,res)=>{
-  let writer,releaseAssemblyUpload=false;
-  const reply=(status,type,body,headers={})=>{res.writeHead(status,{'Content-Type':type,...headers});res.end(req.method==='HEAD'?undefined:body);};
+  let writer,browserAccount,releaseAssemblyUpload=false;
+  const reply=(status,type,body,headers={})=>{res.writeHead(status,{'Content-Type':type,...headers});if(type.startsWith('text/html')&&typeof body==='string'&&!body.includes('data-signed-out'))body=body.replace('</head>','<script src="/hosted/browser-session.js"'+(browserAccount?' data-account="'+browserAccount+'"':'')+'></script></head>');
+    res.end(req.method==='HEAD'?undefined:body);};
   const hostedPage=(status,body)=>reply(status,'text/html; charset=utf-8',publicFiles.has('/guide/studio-shell.js')&&publicFiles.has('/guide/studio-shell.css')?
     body.replace('</head>','<link rel="stylesheet" href="/guide/studio-shell.css"><script type="module" src="/guide/studio-shell.js"></script></head>'):body);
   const redirect=(url,headers={})=>reply(303,'text/plain','',{Location:url,...headers});
@@ -139,10 +246,14 @@ const server=createServer(async(req,res)=>{
     const u=new URL(req.url,authority),method=req.method,reading=method==='GET'||method==='HEAD';
     if(u.origin!==authority.origin)throw new Problem(421,'Use a configured Studio address.');
     if(u.pathname==='/healthz'&&reading)return reply(200,'application/json',health);
-    if(!reading&&req.headers.origin!==authority.origin)throw new Problem(403,'Use this Studio to make changes.');
+    if(u.pathname==='/hosted/browser-session.js'&&reading)
+      return reply(200,'text/javascript; charset=utf-8',readFileSync(new URL('./browser-session.js',import.meta.url)));
+    const deviceRequest=u.pathname.startsWith('/api/device-sync/');
+    if(!deviceRequest&&!reading&&req.headers.origin!==authority.origin)throw new Problem(403,'Use this Studio to make changes.');
     const secure=authority.protocol==='https:',cookies=secure?'__Host-studio':'studio_local',guestCookie=cookies+'-guest';
     const cookie=(value,age,name=cookies)=>name+'='+value+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+age+(secure?'; Secure':'');
     if(trafficGate&&await trafficGate(req,res))return;
+    if(deviceRequest){await handleDevice({request:req,url:u,reply});return;}
     if(u.pathname==='/download/windows'&&reading){
       if(releaseLink)return redirect(releaseLink.href);
       if(!zip)throw new Problem(404,'The Windows download is unavailable.');
@@ -167,29 +278,46 @@ const server=createServer(async(req,res)=>{
     const tokens=(req.headers.cookie||'').split(';').map(c=>c.trim());
     const readCookie=name=>tokens.find(c=>c.startsWith(name+'='))?.slice(name.length+1);
     const session=readCookie(cookies),account=accounts.user(session);
+    if(/^[a-f0-9-]{36}$/i.test(account||''))browserAccount=account;
     const guestSession=readCookie(guestCookie),guest=accounts.user(guestSession);
     const info=guest&&accounts.guestInfo(guest);
     const download=Boolean(zip||releaseLink), roles=accounts.access(account);
     const form=async()=>{if(!req.headers['content-type']?.startsWith('application/x-www-form-urlencoded'))throw new Problem(415,'Use the account or project form.');return Object.fromEntries(new URLSearchParams((await readBody(req,8192)).toString()));};
     if(u.pathname==='/'&&reading&&!account&&!info)return sharedHome?reply(200,'text/html; charset=utf-8',homePage(download,false,false,false)):hostedPage(200,landing(download));
     if(u.pathname==='/home'&&reading)return sharedHome?reply(200,'text/html; charset=utf-8',homePage(download,account,roles.cloud,Boolean(info))):hostedPage(200,landing(download));
-    if(u.pathname==='/guest'&&method==='POST'){
-      if(account&&roles.cloud)return redirect('/projects');
-      if(info)return redirect('/p/'+accounts.list(guest)[0].id+'/design/?mode=edit');
-      const {model}=await form();
-      checkSpace(data,'new',true);
-      const opened=accounts.beginGuest(req.socket.remoteAddress||'',model||'shed');
-      return redirect('/p/'+opened.id+'/design/?mode=edit',{'Set-Cookie':cookie(opened.session,604800,guestCookie)});
+    if(u.pathname==='/start'&&reading&&startPage){
+      if(account&&roles.cloud||info&&accounts.guidedGuest(guest))return reply(200,'text/html; charset=utf-8',startPage);
+      const choice=info?'<p>You already have a temporary project. Keep or return to it before starting another.</p><a href="/guest-project">Return to guest project</a>':
+        '<p>Start a private temporary project. This browser can reopen it for seven days.</p><form method="post" action="/guest"><input type="hidden" name="next" value="start"><input type="hidden" name="model" value="custom"><button>Start a temporary project</button></form>';
+      return hostedPage(200,failure('')
+        .replace('<h1>Studio</h1><p role="alert"></p>','<h1>Start with a brief</h1>'+choice));
     }
+    if(u.pathname==='/guest'&&method==='POST'){
+      const {model,next}=await form(),guided=next==='start'&&Boolean(startPage);
+      if(account&&roles.cloud)return redirect(guided?'/start':'/projects');
+      if(info)return redirect(guided?'/start':'/p/'+accounts.list(guest)[0].id+'/design/?mode=edit');
+      checkSpace(data,'new',true);
+      const opened=accounts.beginGuest(req.socket.remoteAddress||'',guided?'custom':model||'shed',guided);
+      return redirect(guided?'/start':'/p/'+opened.id+'/design/?mode=edit',{'Set-Cookie':cookie(opened.session,604800,guestCookie)});
+    }
+    const browserScope=account&&accounts.draftScope(session);
+    const browserLease=id=>account&&accounts.browserProject(account,browserScope,id);
     if(['/login','/register'].includes(u.pathname)){
       const register=u.pathname==='/register';
       const separate=!register&&u.searchParams.get('separate')==='1';
-      if(reading)return hostedPage(200,signIn(register,'',Boolean(info),separate));
+      if(reading){
+        let html=signIn(register,'',Boolean(info),separate);
+        if(!account&&u.searchParams.has('signed-out'))html=html.replace('</head>','<script src="/hosted/browser-session.js" data-signed-out></script></head>');
+        return hostedPage(200,html);
+      }
       if(method!=='POST')throw new Problem(405,'Use the sign-in form.');
       try{
         const claiming=info&&!separate;
         const value=await accounts.authenticate(await form(),register,req.socket.remoteAddress||'',claiming?guestSession:null);
-        if(session)accounts.logout(session);
+        if(session){
+          if(account)accounts.endBrowserProjects(account,browserScope);
+          accounts.logout(session);
+        }
         const headers=[cookie(value,604800)];
         if(claiming)headers.push(cookie('',0,guestCookie));
         return redirect('/projects',{'Set-Cookie':headers});
@@ -223,7 +351,31 @@ const server=createServer(async(req,res)=>{
     if(u.pathname==='/api/account'&&reading)
       return reply(200,'application/json',JSON.stringify({signedIn:Boolean(account),cloud:roles.cloud,admin:roles.admin}));
     if(u.pathname==='/storage'&&reading)
-      return account?reply(200,'text/html; charset=utf-8',storagePage(roles,Boolean(info))):redirect('/login');
+      return account?hostedPage(200,storagePage(roles,Boolean(info),{available:providers?.available(account,'openai')},{list:accounts.devices.list(account)})):redirect('/login');
+    if(u.pathname==='/storage/models'&&providers&&account){
+      if(!providers.available(account,'openai'))throw new Problem(403,'Your Studio administrator can enable personal connections.');
+      let status='';
+      if(!reading){
+        if(method!=='POST')throw new Problem(405,'Use the model settings form.');
+        const input=await form();
+        if(accounts.user(session)!==account)throw new Problem(403,'Sign in again to manage your connection.');
+        status=(await providers.settings(account,input)).status;
+      }
+      const models=await Promise.all(['openai','anthropic'].map(route=>providers.settings(account,{route,action:'status'})));
+      return hostedPage(200,modelSettingsPage(models,status));
+    }
+    if(u.pathname==='/storage/device'&&method==='POST'){
+      if(!account||!roles.cloud)throw new Problem(403,'Cloud storage is required to connect a device.');
+      const {action,id}=await form();
+      if(accounts.user(session)!==account)throw new Problem(403,'Sign in again to manage devices.');
+      if(action==='issue'){
+        const pairing=accounts.devices.issue(account);
+        if(!pairing)throw new Problem(403,'Cloud storage access changed.');
+        return hostedPage(200,storagePage(roles,Boolean(info),{available:providers?.available(account,'openai')},{list:accounts.devices.list(account),pairing}));
+      }
+      if(action!=='revoke'||!accounts.devices.revoke(account,id))throw new Problem(404,'Device unavailable.');
+      return redirect('/storage');
+    }
     if(u.pathname==='/storage/admin-activation'&&method==='POST'){
       if(!account)throw new Problem(401,'Sign in to activate your invitation.');
       const {invite}=await form();
@@ -246,26 +398,41 @@ const server=createServer(async(req,res)=>{
         const {action,target,email,cloud,confirmation}=await form(),actor=accounts.user(session);
         if(action==='invite')return reply(200,'text/html; charset=utf-8',adminPage(accounts.adminAccounts(actor),accounts.adminInvite(actor)));
         if(action==='add')return hostedPage(200,adminPage(accounts.adminAccounts(actor),accounts.addAccount(actor,email,cloud==='yes')));
-        accounts.changeAccess(actor,target,action);
+        const aiAction=/^(personal|operator)-(on|off)$/.exec(action||'');
+        if(aiAction)accounts.changeAiAccess(actor,target,aiAction[1],aiAction[2]==='on');
+        else if(action==='remove')accounts.removeSignIn(actor,target,confirmation,owner=>writing.has(owner));
+        else accounts.changeAccess(actor,target,action);
         return redirect('/admin/accounts');
       }
     }
-    if(u.pathname==='/logout'&&method==='POST'){accounts.logout(session);return redirect('/login',{'Set-Cookie':cookie('',0),'Clear-Site-Data':'"cache", "storage"'});}
+    if(u.pathname==='/logout'&&method==='POST'){
+      if(account)accounts.endBrowserProjects(account,browserScope);
+      accounts.logout(session);await sweep();
+      return redirect('/login?signed-out=1',{'Set-Cookie':cookie('',0),'Clear-Site-Data':'"cache"'});
+    }
     if(info&&(u.pathname==='/guest-project'||(!account&&['/','/projects'].includes(u.pathname)))&&reading)return hostedPage(200,guestProjects(accounts.list(guest)[0],info.until));
     if(!account&&!info){
       if(reading&&['/','/projects'].includes(u.pathname))return redirect('/login');
       throw new Problem(401,guestSession?'Your guest session has ended. Open Studio to start again, or sign in to reopen a project you kept.':'Use the original guest browser or sign in to open this project.');
     }
+    if(u.pathname==='/api/browser-projects/open'&&method==='POST'){
+      if(!account)throw new Problem(401,'Sign in to open a browser project.');
+      return await saving(account,async()=>{
+        const opened=await openBrowserProject({req,account,session,accounts,data,readBody,checkSpace,inspectTransfer,stageProject,sweep});
+        return reply(201,'application/json',JSON.stringify(opened));
+      });
+    }
     if(reading&&['/','/projects'].includes(u.pathname)){
       let html=projects(roles.cloud?accounts.list(account):[],download,roles);
       if(info)html=html.replace('</main>','<p><a href="/guest-project">Return to separate guest project</a></p></main>');
+      if(account)html=browserLocalDashboard(html,account);
       return hostedPage(200,html);
     }
     const assemblyRoute=u.pathname==='/api/assembly-library'||/^\/p\/[a-f0-9-]{36}\/api\/assembly-library$/.test(u.pathname);
     if(assemblyRoute&&assemblyLibrary){
       const scope=u.pathname.split('/')[2];
       const owner=u.pathname.startsWith('/p/')?
-        (account&&accounts.owned(account,scope)?.owner)||(info&&accounts.owned(guest,scope)?.owner):
+        (account&&accounts.owned(account,scope)?.owner)||(info&&accounts.owned(guest,scope)?.owner)||(reading&&browserLease(scope)?.owner):
         (roles.cloud&&account)||(info&&guest);
       if(!owner)throw new Problem(404,'Library or project unavailable.');
       let body;
@@ -292,6 +459,53 @@ const server=createServer(async(req,res)=>{
       res.writeHead(answer.status,{'Content-Type':type});
       await pipeline(Readable.fromWeb(answer.body),res);
       return;
+    }
+    if(u.pathname==='/api/library-conversation'&&libraryJournal){
+      const owner=roles.cloud?account:info&&guest;
+      if(!owner)throw new Problem(401,'Sign in with cloud storage or start a private temporary session.');
+      if(reading)return reply(200,'application/json',JSON.stringify(libraryJournal.read(owner)));
+      if(method!=='POST'||!req.headers['content-type']?.startsWith('application/json'))throw new Problem(415,'Use the library chat form.');
+      return await saving(owner,async()=>{
+        const bytes=await readBody(req,owner===guest?4*1024*1024:intakeBytes);
+        checkSpace(data,'new',owner===guest,bytes.length);
+        let input;try{input=JSON.parse(bytes);}catch{throw new Problem(400,'Invalid library message.');}
+        if(accounts.user(owner===guest?guestSession:session)!==owner)throw new Problem(403,'Library access changed.');
+        const answer=await libraryJournal.turn(owner,input);
+        return reply(200,'application/json',JSON.stringify(answer));
+      });
+    }
+    if(u.pathname==='/api/project-intake'&&method==='POST'&&startPage){
+      const owner=roles.cloud?account:info&&accounts.guidedGuest(guest)&&guest;
+      if(!owner)throw new Problem(403,'Sign in with cloud storage or start a new temporary project.');
+      const temporary=owner===guest;
+      const authorize=()=>{
+        if(accounts.user(temporary?guestSession:session)!==owner||!temporary&&!accounts.access(owner).cloud)
+          throw new Problem(403,'Project access changed. Sign in again.');
+      };
+      if(!req.headers['content-type']?.startsWith('application/json'))throw new Problem(415,'Choose the project brief form.');
+      return await saving(owner,async()=>{
+        const bytes=await readBody(req,temporary?4*1024*1024:intakeBytes);
+        let payload,sources;
+        try{payload=JSON.parse(bytes);sources=mergeSources([],payload.files);}catch(error){throw new Problem(400,error.message);}
+        const {name,brief,intake}=payload;
+        if(typeof name!=='string'||!name.trim()||name.length>100||typeof brief!=='string'||brief.length>8000||
+          !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(intake||'')||!brief.trim()&&!sources.length)
+          throw new Problem(400,'Enter a project name and a brief or source file.');
+        authorize();
+        const content=createHash('sha256').update(JSON.stringify({name,brief,files:payload.files})).digest('hex');
+        const id=temporary?accounts.setGuidedGuest(owner,name,intake,content):accounts.projectOperation(owner,'intake',intake,content);
+        checkSpace(data,id,temporary,bytes.length);
+        if(!accounts.owned(owner,id))accounts.create(owner,name,'custom',id);
+        const row=accounts.owned(owner,id);
+        await services.use({...row,guest:temporary},async upstream=>{
+          authorize();
+          const result=await fetch(upstream+'/api/dialogue/sources',{method:'POST',redirect:'error',headers:{'content-type':'application/json'},
+            signal:AbortSignal.timeout(35000),body:JSON.stringify({revision:0,brief,files:payload.files,intake})});
+          if(!result.ok){const problem=await result.json().catch(()=>null);throw new Problem(result.status,problem?.error||'Studio could not save the brief.');}
+          authorize();
+        });
+        return reply(201,'application/json',JSON.stringify({href:'/p/'+id+'/design/'}));
+      });
     }
     if(u.pathname==='/api/storage/import'&&method==='POST'){
       if(!roles.cloud)throw new Problem(403,'Cloud storage is required.');
@@ -323,9 +537,17 @@ const server=createServer(async(req,res)=>{
     }
     if(u.pathname==='/projects'&&method==='POST'){const {name,model}=await form();checkSpace(data,'new',false);const id=accounts.create(account||guest,name,model);return redirect('/p/'+id+'/design/?mode=edit');}
     const scoped=/^\/p\/([a-f0-9-]{36})(\/.*)$/.exec(u.pathname);
-    const project=scoped&&((account&&accounts.owned(account,scoped[1]))||(info&&accounts.owned(guest,scoped[1])));if(!project)throw new Problem(404,'Project or page unavailable.');
-    project.guest=Boolean(info&&project.owner===guest);
+    const project=scoped&&((account&&accounts.owned(account,scoped[1]))||(info&&accounts.owned(guest,scoped[1]))||browserLease(scoped[1]));if(!project)throw new Problem(404,'Project or page unavailable.');
+    project.guest=Boolean(project.browserTemporary||info&&project.owner===guest);
+    const stillOwned=()=> project.browserTemporary ?
+      accounts.user(session)===account&&browserLease(project.id) :
+      accounts.user(project.guest?guestSession:session)===project.owner&&accounts.owned(project.owner,project.id);
     const path=scoped[2];
+    if(path==='/api/browser-projects/close'&&method==='POST'&&project.browserTemporary){
+      if(writing.has(project.owner))throw new Problem(409,'Wait until the current save finishes.');
+      accounts.endBrowserProjects(account,browserScope,project.id);await sweep();
+      return reply(204,'text/plain','');
+    }
     if(path==='/projects'&&reading)return redirect('/projects');
     if(path==='/api/storage/update'&&method==='POST'){
       if(project.guest||!roles.cloud)throw new Problem(403,'Cloud storage is required.');
@@ -359,21 +581,28 @@ const server=createServer(async(req,res)=>{
       });
       return;
     }
-    if(path==='/api/storage/export'&&reading){
+    if((path==='/api/storage/export'||project.browserTemporary&&path==='/api/browser-projects/export')&&reading){
       const bytes=await services.use(project,async upstream=>{
         const answer=await fetch(upstream+'/api/project-checkpoint',{redirect:'error',signal:AbortSignal.timeout(20000)});
         if(!answer.ok)throw new Problem(502,'Studio could not read the current project.');
-        if(!accounts.owned(project.owner,project.id)||accounts.user(project.guest?guestSession:session)!==project.owner)
-          throw new Problem(409,'Project access changed. Reopen Your Projects.');
         const file=await answer.json();
+        if(!stillOwned())throw new Problem(409,'Project access changed. Reopen Your Projects.');
         return makeTransfer([{key:project.id,name:project.name,file}]);
       });
+      if(path==='/api/browser-projects/export')requireReopenable(bytes);
       return reply(200,'application/octet-stream',bytes,{'Content-Disposition':'attachment; filename="Studio-project.studio"'});
     }
     if(path==='/api/copy-sources'&&reading)return reply(200,'application/json','[]');
     if(path==='/api/dialogue/reader'&&reading)return reply(200,'application/json','{"fast":false,"handwriting":false,"visual":false,"precedent":false}');
+    if(path==='/api/dialogue/connection'&&method==='POST'&&providers){
+      if(!account)throw new Problem(401,'Sign in to use a connected Designer reader.');
+      if(!req.headers['content-type']?.startsWith('application/json'))throw new Problem(415,'Use the connection form.');
+      let input;try{input=JSON.parse(await readBody(req,4096));}catch(error){if(error.status)throw error;throw new Problem(400,'Invalid model connection request.');}
+      if(accounts.user(session)!==account)throw new Problem(403,'Sign in again to manage your connection.');
+      return reply(200,'application/json',JSON.stringify(await providers.settings(account,input)));
+    }
     if(!permitted(path,method))throw new Problem(404,'This operation is unavailable in the hosted edition.');
-    let body;
+    let body,providerRoute;
     if(!reading){
       if(!req.headers['content-type']?.startsWith('application/json'))throw new Problem(415,'Expected JSON.');
       if(writing.size>=4||writing.has(project.owner))throw new Problem(429,'Another save is in progress. Try again shortly.');
@@ -382,17 +611,31 @@ const server=createServer(async(req,res)=>{
       checkSpace(data,project.id,project.guest,body.length);
       if(path==='/api/dialogue/turn'){
         let turn;try{turn=JSON.parse(body);}catch{throw new Problem(400,'Invalid project message.');}
-        if(!turn||typeof turn!=='object'||Array.isArray(turn)||(turn.reader&&turn.reader!=='offline')||turn.research)throw new Problem(400,'Only the built-in project reader is available.');
-        turn.reader='offline';turn.research=false;body=Buffer.from(JSON.stringify(turn));
+        if(!turn||typeof turn!=='object'||Array.isArray(turn))throw new Problem(400,'Invalid project message.');
+        if(turn.reader&&turn.reader!=='offline'){
+          if(!account||!providers?.available(account,turn.reader))throw new Problem(403,'This Studio account does not have access to that Designer reader.');
+          providerRoute=turn.reader;
+        }else if(turn.research)throw new Problem(400,'Web research needs a connected reader.');
+        turn.reader=providerRoute||'offline';turn.research=Boolean(providerRoute&&providerRoute!=='managed'&&turn.research);body=Buffer.from(JSON.stringify(turn));
       }
     }
-    const stillOwned=()=>accounts.user(project.guest?guestSession:session)===project.owner&&accounts.owned(project.owner,project.id);
     if(!stillOwned())throw new Problem(409,'Project access changed. Reopen Your Projects.');
     await services.use(project,async upstream=>{
       if(!stillOwned())throw new Problem(409,'Project access changed. Reopen Your Projects.');
       const headers={};
       for(const name of ['content-type','x-studio-design-revision','x-studio-foundation-version','x-studio-foundation-revision'])if(req.headers[name])headers[name]=req.headers[name];
-      const answer=await fetch(upstream+path+u.search,{method,headers,body,redirect:'manual',signal:AbortSignal.timeout(45000)});
+      const ask=()=>fetch(upstream+path+u.search,{method,headers,body,redirect:'manual',signal:AbortSignal.timeout(providerRoute?200000:45000)});
+      let answer;
+      try{answer=providerRoute?await providers.reading(project.id,account,providerRoute,()=>Boolean(stillOwned()&&accounts.user(session)===account),ask):await ask();}
+      catch(error){
+        const reset=['ECONNRESET','UND_ERR_SOCKET'].includes(error.cause?.code);
+        if(!project.browserTemporary||!reading||!reset||!stillOwned())throw error;
+        answer=await ask();
+      }
+      if(!stillOwned()){
+        await answer.body?.cancel();
+        throw new Problem(409,'Project access changed. Reopen Your Projects.');
+      }
       if(answer.status>=300&&answer.status<400){
         const dest=new URL(answer.headers.get('location'),upstream);
         if(dest.origin!==upstream)throw new Problem(404,'This destination is unavailable.');
@@ -407,12 +650,17 @@ const server=createServer(async(req,res)=>{
       }
       if(method==='HEAD'||!answer.body)return reply(answer.status,type,'');
       if(!isApi&&/(javascript|text\/html|text\/css)/i.test(type)){
-        const scope=accounts.draftScope(project.guest?guestSession:session);
-        let bytes=browserAsset(path,type,Buffer.from(await answer.arrayBuffer()),project.id,scope);
-        if(project.guest&&['/','/index.html','/design/','/design/index.html'].includes(path)){
+        const scope=accounts.draftScope(project.guest&&!project.browserTemporary?guestSession:session);
+        let bytes=browserAsset(path,type,Buffer.from(await answer.arrayBuffer()),project.id,scope,{
+          personal:Boolean(providers?.available(account,'openai')),operator:Boolean(providers?.available(account,'managed'))
+        });
+        if(project.browserTemporary&&/text\/html/i.test(type)){
+          bytes=browserLocalEditor(bytes.toString(),account,project.id);
+        }
+        if(project.guest&&!project.browserTemporary&&['/','/index.html','/design/','/design/index.html'].includes(path)){
           bytes=bytes.toString().replace(/<body\b[^>]*>/i,tag=>tag+guestBanner(info.until));
         }
-        return reply(answer.status,type,bytes);
+        return reply(answer.status,type,/text\/html/i.test(type)?bytes.toString():bytes);
       }
       const stream=Readable.fromWeb(answer.body);
       stream.on('error',()=>{if(!res.destroyed)res.destroy();});
@@ -435,7 +683,7 @@ function close(){
   clearInterval(sweepTimer);
   const deadline=setTimeout(()=>server.closeAllConnections(),10000);
   deadline.unref();
-  server.close(()=>{clearTimeout(deadline);services.close();accounts.close();assemblyDb?.close();process.exit(0);});
+  server.close(()=>{clearTimeout(deadline);services.close();providers?.close();accounts.close();assemblyDb?.close();libraryJournalDb?.close();process.exit(0);});
   server.closeIdleConnections();
 }
 process.once('SIGTERM',close);process.once('SIGINT',close);process.on('message',m=>{if(m==='shutdown')close();});

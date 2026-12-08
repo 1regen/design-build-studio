@@ -23,7 +23,7 @@ export function publicRuntime(root) {
     if(!/^[a-f0-9]{64}$/.test(expected?.[key]||'')||createHash('sha256').update(readFileSync(join(root,path))).digest('hex')!==expected[key])throw Error('Unrecognized public content: '+path);
   }
 }
-export function projectServices(root,data) {
+export function projectServices(root,data,registerProvider) {
   const active=new Map(),limit=Number(process.env.STUDIO_MAX_PROJECT_SERVICES||3);
   if(!Number.isInteger(limit)||limit<1||limit>4)throw Error('Choose 1–4 project services.');
   function start(project) {
@@ -31,9 +31,11 @@ export function projectServices(root,data) {
     const folder=join(data,'projects',project.id);
     const env={NODE_ENV:'production',SHED_BUDGET_PORT:'0',STUDIO_PROJECT_DIR:folder,
       STUDIO_PROJECT_ID:project.source||(project.model==='shed'?'shed':project.id), STUDIO_PROJECT_NAME:project.name,
-      STUDIO_COMPONENT_CATALOGUE_DIR:join(data,'account-libraries',project.owner),
+      STUDIO_COMPONENT_CATALOGUE_DIR:project.browserTemporary?folder:join(data,'account-libraries',project.owner),
       STUDIO_WORKSPACE_ID:project.id,STUDIO_WORKSPACE_NAME:project.name,STUDIO_HUB_PORT:'1'};
     if(process.env.SystemRoot)env.SystemRoot=process.env.SystemRoot;
+    const provider=registerProvider?.(project.id);
+    if(provider)Object.assign(env,provider.env);
     const child=fork(new URL('./child.mjs',import.meta.url),[join(root,'budget/server.mjs')],{cwd:root,env,silent:true,windowsHide:true,execArgv:['--max-old-space-size=192']});
     const service={child,owner:project.owner,users:0,touched:Date.now(),ready:null};
     service.ready=new Promise((resolve,reject)=>{
@@ -45,7 +47,7 @@ export function projectServices(root,data) {
         if(match){clearTimeout(timer);resolve('http://127.0.0.1:'+match[1]);}
       });
       child.stderr.resume();
-      const stop=()=>{clearTimeout(timer);if(active.get(project.id)===service)active.delete(project.id);reject(new Problem(503,'Project service unavailable.'));};
+      const stop=()=>{provider?.close();clearTimeout(timer);if(active.get(project.id)===service)active.delete(project.id);reject(new Problem(503,'Project service unavailable.'));};
       child.once('exit',stop);child.once('error',stop);
     });
     active.set(project.id,service);return service;
@@ -96,7 +98,7 @@ export function permitted(path,method) {
 }
 
 // Adapt trusted application code and markup only. Project JSON, uploaded sources and generated model data are opaque.
-export function browserAsset(path,type,raw,id,draftScope){
+export function browserAsset(path,type,raw,id,draftScope,ai={}){
   if(path==='/design/model.js'||path==='/assemblies/atlas/saved.mjs'||!/(javascript|text\/html|text\/css)/i.test(type))return raw;
   let text=raw.toString('utf8');
   const base='/p/'+id;
@@ -110,12 +112,17 @@ export function browserAsset(path,type,raw,id,draftScope){
   }
   if(path==='/'||path==='/index.html')text=text.replace('</head>','<link rel="stylesheet" href="/hosted/workspace.css"><script type="module" src="/hosted/workspace.js"></script></head>');
   if(path==='/design/assistant.js'){
-    text=text.replace(/<option value="(?:plan|managed|connected)">[^<]*<\/option>/g,'')
-      .replace("const chosen=localStorage.getItem('studio.reader');","const chosen='offline';")
+    const supported=new Set(['offline',...(ai.personal?['openai','anthropic']:[]),...(ai.operator?['managed']:[])]);
+    text=text.replace(/<option value="(plan|managed|connected|openai|anthropic)">[^<]*<\/option>/g,(option,name)=>supported.has(name)?option:'')
+      .replaceAll("'studio.reader'",JSON.stringify('studio.hosted.reader.'+draftScope))
+      .replace("const chosen=localStorage.getItem("+JSON.stringify('studio.hosted.reader.'+draftScope)+");",
+        'const choice=localStorage.getItem('+JSON.stringify('studio.hosted.reader.'+draftScope)+');const chosen='+JSON.stringify([...supported])+'.includes(choice)?choice:"offline";')
       .replace("reader.querySelector('[value=connected]').disabled=!j.connected;","")
       .replace('<option value="offline">Offline</option>','<option value="offline">Built-in project reader</option>')
       .replace('Offline reads your message and written brief. Choose a connected reader to interpret the drawing.','The built-in reader uses your message and written brief. Open Sheets to review and mark a PNG.')
       .replace('Reads this project on this computer.','Reads this private project.')
+      .replace("codeInput.hidden=reader.value!=='managed'&&!ownKey;",'codeInput.hidden=!ownKey;connect.hidden=!ownKey;disconnect.hidden=!ownKey;')
+      .replace("find('.research-toggle').hidden=!cloud;","find('.research-toggle').hidden=!cloud||reader.value==='managed';")
       .replace('const draftKey=\'studio.unsent.\'+StudioProject.id;', 'const draftKey='+JSON.stringify('studio.hosted.draft.'+draftScope+'.'+id)+';');
   }
   if(path==='/design/illustration/workspace.js')text=text.replace("return 'studio.sheet-view.'+StudioProject.id","return "+JSON.stringify('studio.hosted.view.'+draftScope+'.'+id));
@@ -129,12 +136,12 @@ const mib=1024*1024;
 function sqliteSize(base){return diskSize(base)+diskSize(base+'-wal')+diskSize(base+'-shm');}
 export function checkSpace(data,id,guest,bytes=0){
   const volume=statfsSync(data),free=volume.bavail*volume.bsize;
-  const parent=join(data,'projects'),projectSize=sqliteSize(join(parent,id,'project.sqlite'));
+  const parent=join(data,'projects'),projectSize=sqliteSize(join(parent,id,'project.sqlite'))+sqliteSize(join(parent,id,'component-catalogue.sqlite'));
   if(projectSize+bytes>(guest?16:192)*mib)throw new Problem(507,guest?'This guest project is full. Keep it in an account to continue.':'This project has reached its storage allowance.');
   if(free<768*mib+bytes)throw new Problem(507,'Studio storage is low. Please try saving later.');
-  let used=sqliteSize(join(data,'accounts.sqlite'))+sqliteSize(join(data,'assemblies.sqlite'));
+  let used=sqliteSize(join(data,'accounts.sqlite'))+sqliteSize(join(data,'assemblies.sqlite'))+sqliteSize(join(data,'library-dialogue.sqlite'));
   if(existsSync(parent))for(const entry of readdirSync(parent,{withFileTypes:true})){
-    if(entry.isDirectory())used+=sqliteSize(join(parent,entry.name,'project.sqlite'));
+    if(entry.isDirectory())used+=sqliteSize(join(parent,entry.name,'project.sqlite'))+sqliteSize(join(parent,entry.name,'component-catalogue.sqlite'));
   }
   const libraries=join(data,'account-libraries');
   if(existsSync(libraries))for(const entry of readdirSync(libraries,{withFileTypes:true}))

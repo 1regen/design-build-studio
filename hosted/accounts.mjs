@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
+import {openCloudDevices} from './cloud-devices.mjs';
+import {openProviderVault} from './provider-vault.mjs';
 
 const derive = promisify(scrypt);
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -22,9 +24,23 @@ export function openAccounts(dir) {
     CREATE INDEX IF NOT EXISTS projects_owner ON projects(owner);
     CREATE TABLE IF NOT EXISTS project_sources (id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, source TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS guests(owner TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE, until INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS browser_editors(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      actor TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, scope TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS expired_folders(id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS guided_guests(owner TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+      project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,intake TEXT,content TEXT);
     CREATE TABLE IF NOT EXISTS draft_scopes(hash TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE, scope TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS attempts(key TEXT PRIMARY KEY, since INTEGER NOT NULL, count INTEGER NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS attempts(key TEXT PRIMARY KEY, since INTEGER NOT NULL, count INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS operator_usage(owner TEXT NOT NULL REFERENCES users ON DELETE CASCADE, month TEXT NOT NULL, used INTEGER NOT NULL,
+      PRIMARY KEY(owner,month));
+    CREATE TABLE IF NOT EXISTS account_ai_access(owner TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+      personal INTEGER NOT NULL DEFAULT 0, operator INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS retired_accounts(owner TEXT PRIMARY KEY REFERENCES users, retired INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS project_operations(owner TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+      kind TEXT NOT NULL, token TEXT NOT NULL, content TEXT NOT NULL, project TEXT NOT NULL UNIQUE, created INTEGER NOT NULL,
+      PRIMARY KEY(owner,kind,token));
+    CREATE TABLE IF NOT EXISTS device_project_receipts(
+      project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, digest TEXT NOT NULL);`);
   const sql = statement => db.prepare(statement);
   const hour = 3600000;
   function throttle(key,max) {
@@ -50,6 +66,7 @@ export function openAccounts(dir) {
     db.exec("CREATE TABLE IF NOT EXISTS account_access(user TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE, cloud INTEGER NOT NULL DEFAULT 0, admin INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0)");
     if(!exists)sql("INSERT INTO account_access(user,cloud) SELECT id,1 FROM users WHERE NOT EXISTS (SELECT 1 FROM guests WHERE owner=id)").run();
   });
+  const retired=user=>Boolean(user&&sql('SELECT 1 FROM retired_accounts WHERE owner=?').get(user));
   function access(user){
     const row=user&&sql('SELECT cloud,admin,disabled FROM account_access WHERE user=?').get(user);
     return {cloud:Boolean(row?.cloud),admin:Boolean(row?.admin),disabled:Boolean(row?.disabled)};
@@ -71,6 +88,12 @@ export function openAccounts(dir) {
     if(!roles.admin||roles.disabled)throw new Problem(403,'Administrator access required.');
   }
   function guestInfo(user){return sql('SELECT until FROM guests WHERE owner=?').get(user);}
+  const devices=openCloudDevices({db,transaction,canUseCloud:owner=>{const a=access(owner);return a.cloud&&!a.disabled&&!retired(owner);}});
+  function aiAccess(owner){
+    const row=owner&&sql('SELECT personal,operator FROM account_ai_access WHERE owner=?').get(owner);
+    const enabled=owner&&!access(owner).disabled&&!retired(owner);
+    return {personal:Boolean(enabled&&row?.personal),operator:Boolean(enabled&&row?.operator)};
+  }
   function checkProjectCapacity(){
     if(sql('SELECT count(*) AS n FROM projects').get().n>=256)
       throw new Problem(503,'Studio has reached its project capacity. Existing projects can still open.');
@@ -80,7 +103,63 @@ export function openAccounts(dir) {
     sql('DELETE FROM users WHERE id=?').run(owner);
   }
   return {
-    guestInfo, access,
+    guestInfo, access, devices, aiAccess,
+    providerVault(masterKey){return openProviderVault({db,masterKey,canConnect:owner=>aiAccess(owner).personal});},
+    operatorAllowance({account,total}){
+      if(!Number.isSafeInteger(account)||!Number.isSafeInteger(total)||account<1||total<account||total>5000)throw Error('Choose bounded Studio AI reading allowances.');
+      return {use(owner){transaction(()=>{
+        if(!aiAccess(owner).operator)throw new Problem(403,'Studio AI access changed.');
+        const month=new Date().toISOString().slice(0,7);
+        const own=sql('SELECT used FROM operator_usage WHERE owner=? AND month=?').get(owner,month)?.used||0;
+        const aggregate=sql('SELECT COALESCE(sum(used),0) AS used FROM operator_usage WHERE month=?').get(month).used;
+        if(own>=account||aggregate>=total)throw new Problem(429,'This month’s Studio AI allowance has been used.');
+        sql('INSERT INTO operator_usage VALUES(?,?,1) ON CONFLICT(owner,month) DO UPDATE SET used=used+1').run(owner,month);
+      });}};
+    },
+    changeAiAccess(actor,target,field,enabled){
+      if(!['personal','operator'].includes(field)||typeof enabled!=='boolean')throw new Problem(400,'Choose an AI access setting.');
+      transaction(()=>{
+        requireAdmin(actor);
+        if(retired(target)||!sql('SELECT 1 FROM account_access WHERE user=?').get(target))throw new Problem(404,'Account unavailable.');
+        sql('INSERT INTO account_ai_access(owner) VALUES(?) ON CONFLICT(owner) DO NOTHING').run(target);
+        sql('UPDATE account_ai_access SET '+field+'=? WHERE owner=?').run(Number(enabled),target);
+      });
+    },
+    removeSignIn(actor,target,confirmation,isBusy){
+      transaction(()=>{
+        requireAdmin(actor);
+        const row=sql('SELECT u.login,a.admin FROM users u JOIN account_access a ON u.id=a.user WHERE u.id=?').get(target);
+        if(!row||retired(target))throw new Problem(404,'Account unavailable.');
+        if(row.admin||actor===target)throw new Problem(409,'An administrator account cannot be removed here.');
+        if(confirmation!==row.login)throw new Problem(400,'Type the exact account email to confirm.');
+        if(isBusy(target))throw new Problem(409,'This account is saving work. Try again shortly.');
+        sql('INSERT INTO retired_accounts VALUES(?,?)').run(target,Date.now());
+        sql("UPDATE users SET login=?,salt='',secret=X'' WHERE id=?").run('retired-'+target+'@studio.invalid',target);
+        sql('UPDATE account_access SET disabled=1,cloud=0 WHERE user=?').run(target);
+        sql('DELETE FROM account_ai_access WHERE owner=?').run(target);
+        sql('DELETE FROM account_activations WHERE user=?').run(target);
+        sql('DELETE FROM sessions WHERE user=?').run(target);
+        if(sql("SELECT 1 FROM sqlite_master WHERE name='hosted_provider_connections'").get())
+          sql('DELETE FROM hosted_provider_connections WHERE owner=?').run(target);
+      });
+      devices.revokeAll(target);
+    },
+    projectOperation(owner,kind,key,content){
+      return transaction(()=>{
+        const old=sql('SELECT project,content FROM project_operations WHERE owner=? AND kind=? AND token=?').get(owner,kind,key);
+        if(old){
+          if(old.content!==content)throw new Problem(409,'This request already belongs to a different saved project.');
+          return old.project;
+        }
+        const now=Date.now();
+        sql('DELETE FROM project_operations WHERE created<? AND NOT EXISTS(SELECT 1 FROM projects WHERE id=project)').run(now-hour);
+        if(sql('SELECT count(*) AS n FROM project_operations WHERE owner=?').get(owner).n>=32)throw new Problem(429,'Too many project requests. Try again later.');
+        const id=randomUUID();
+        sql('INSERT INTO project_operations VALUES(?,?,?,?,?,?)').run(owner,kind,key,content,id,now);
+        return id;
+      });
+    },
+    projectReceipt(id){return sql('SELECT digest FROM device_project_receipts WHERE project=?').get(id)?.digest;},
     claim(accountSession,guestSession){
       transaction(()=>{
         const actor=this.user(accountSession),guest=this.user(guestSession);
@@ -120,18 +199,19 @@ export function openAccounts(dir) {
     },
     adminAccounts(actor){
       requireAdmin(actor);
-      return sql('SELECT u.id,u.login,a.cloud,a.admin,a.disabled, EXISTS(SELECT 1 FROM account_activations WHERE user=u.id) AS pending FROM account_access a JOIN users u ON u.id=a.user ORDER BY u.login').all();
+      return sql('SELECT u.id,u.login,a.cloud,a.admin,a.disabled,COALESCE(ai.personal,0) AS personal,COALESCE(ai.operator,0) AS operator, EXISTS(SELECT 1 FROM account_activations WHERE user=u.id) AS pending FROM account_access a JOIN users u ON u.id=a.user LEFT JOIN account_ai_access ai ON ai.owner=u.id WHERE NOT EXISTS(SELECT 1 FROM retired_accounts WHERE owner=u.id) ORDER BY u.login').all();
     },
     changeAccess(actor,target,action){
       transaction(()=>{
         requireAdmin(actor);
-        if(!sql('SELECT 1 FROM account_access WHERE user=?').get(target))throw new Problem(404,'Account unavailable.');
+        if(retired(target)||!sql('SELECT 1 FROM account_access WHERE user=?').get(target))throw new Problem(404,'Account unavailable.');
         if(actor===target&&action==='disable')throw new Problem(409,'You cannot disable your own account.');
         const changes={grant:'cloud=1',revoke:'cloud=0',disable:'disabled=1',enable:'disabled=0'};
         if(!Object.hasOwn(changes,action))throw new Problem(400,'Choose an account action.');
         sql('UPDATE account_access SET '+changes[action]+' WHERE user=?').run(target);
         if(action==='disable')sql('DELETE FROM sessions WHERE user=?').run(target);
       });
+      if(action==='revoke'||action==='disable')devices.revokeAll(target);
     },
     adminInvite(actor){requireAdmin(actor);return this.invite();},
     addAccount(actor,email,cloud){
@@ -161,18 +241,45 @@ export function openAccounts(dir) {
         sql('UPDATE account_access SET cloud=1 WHERE user=?').run(actor);
       });
     },
-    beginGuest(peer,model){
+    guidedGuest(owner){return sql('SELECT project,intake FROM guided_guests WHERE owner=?').get(owner);},
+    setGuidedGuest(owner,name,intake,content){return transaction(()=>{
+      const row=sql('SELECT project,intake,content FROM guided_guests WHERE owner=?').get(owner);
+      if(!row)throw new Problem(403,'Start a new temporary project before adding a brief.');
+      if(row.intake&&(row.intake!==intake||row.content!==content))throw new Problem(409,'This temporary project already has a brief.');
+      if(!row.intake){
+        sql('UPDATE projects SET name=? WHERE id=? AND owner=?').run(name.trim(),row.project,owner);
+        sql('UPDATE guided_guests SET intake=?,content=? WHERE owner=?').run(intake,content,owner);
+      }
+      return row.project;
+    });},
+    browserProject(actor,scope,id){
+      return sql(`SELECT p.*,s.source,g.until AS expiresAt,1 AS browserTemporary
+        FROM browser_editors b JOIN projects p ON p.id=b.project JOIN guests g ON g.owner=p.owner
+        LEFT JOIN project_sources s ON s.id=p.id
+        WHERE b.actor=? AND b.scope=? AND b.project=? AND g.until>?`).get(actor,scope,id,Date.now());
+    },
+    endBrowserProjects(actor,scope,id=null){
+      sql(`UPDATE guests SET until=0 WHERE owner IN (
+        SELECT p.owner FROM projects p JOIN browser_editors b ON b.project=p.id
+        WHERE b.actor=? AND b.scope=? AND (? IS NULL OR p.id=?))`).run(actor,scope,id,id);
+    },
+    beginGuest(peer,model,guided=false,browser=null){
       if(!['shed','custom'].includes(model))throw new Problem(400,'Choose a starting model.');
       throttle('guest-total',40);throttle('guest-peer:'+peer,20);
       return transaction(()=>{
         if(sql('SELECT count(*) AS n FROM guests').get().n>=40)throw new Problem(503,'Guest spaces are full. Try again later or sign in to your account.');
         checkProjectCapacity();
-        const owner=randomUUID(),id=randomUUID(),session=token(),until=Date.now()+7*24*hour;
+        const owner=randomUUID(),id=randomUUID(),session=token(),until=Date.now()+(browser?6:7*24)*hour;
         sql("INSERT INTO users VALUES(?,?,'',X'')").run(owner,owner);
         sql('INSERT INTO guests VALUES(?,?)').run(owner,until);
-        sql('INSERT INTO sessions VALUES(?,?,?)').run(digest(session),owner,until);
-        sql('INSERT INTO projects VALUES(?,?,?,?)').run(id,owner,model==='shed'?'My Shed study':'My first design',model);
-        return {id,session};
+        if(!browser)sql('INSERT INTO sessions VALUES(?,?,?)').run(digest(session),owner,until);
+        sql('INSERT INTO projects VALUES(?,?,?,?)').run(id,owner,browser?.name||(model==='shed'?'My Shed study':'My first design'),model);
+        if(browser){
+          sql('INSERT INTO browser_editors(project,actor,scope) VALUES(?,?,?)').run(id,browser.actor,browser.scope);
+          if(browser.source)sql('INSERT INTO project_sources(id,source) VALUES(?,?)').run(id,browser.source);
+        }
+        if(guided)sql('INSERT INTO guided_guests(owner,project) VALUES(?,?)').run(owner,id);
+        return {id,session:browser?null:session,until};
       });
     },
     expireGuests(){
@@ -260,7 +367,7 @@ export function openAccounts(dir) {
     logout(value){if(value)sql('DELETE FROM sessions WHERE hash=?').run(digest(value));},
     list(user){return sql('SELECT id,name,model FROM projects WHERE owner=? ORDER BY rowid DESC').all(user);},
     owned(user,id){return (guestInfo(user)||access(user).cloud)&&sql('SELECT p.id,name,model,owner,source FROM projects p LEFT JOIN project_sources s ON p.id=s.id WHERE owner=? AND p.id=?').get(user,id);},
-    create(user,name,model,id=randomUUID(),source=null){
+    create(user,name,model,id=randomUUID(),source=null,deviceDigest=null){
       if(guestInfo(user))throw new Problem(409,'Keep this project in an account to start another.');
       if(!access(user).cloud)throw new Problem(403,'Cloud storage is required to create a saved project.');
       checkProjectCapacity();
@@ -269,6 +376,7 @@ export function openAccounts(dir) {
       transaction(()=>{
         sql('INSERT INTO projects VALUES(?,?,?,?)').run(id,user,name.trim(),model);
         if(source)sql('INSERT INTO project_sources VALUES(?,?)').run(id,source);
+        if(deviceDigest)sql('INSERT INTO device_project_receipts VALUES(?,?)').run(id,deviceDigest);
       });
       return id;
     },

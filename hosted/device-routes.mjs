@@ -1,0 +1,65 @@
+const prefix='/api/device-sync';
+const theirUuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const issue=(status,message)=>Object.assign(new Error(message),{status});
+
+// Windows uses a scoped bearer token. Browser sign-in cookies never authorize this route.
+export function deviceRoutes({devices,storage,libraries,readBody,uploadLimit}){
+  return async function route({request,url,reply}){
+    if(!url.pathname.startsWith(prefix+'/'))return false;
+    if(request.headers.origin)throw issue(403,'Connect from the Windows Studio dashboard.');
+    const path=url.pathname.slice(prefix.length),method=request.method;
+    if(path==='/connect'&&method==='POST'){
+      if(request.headers['content-type']!=='application/json')throw issue(415,'Send the device connection form.');
+      let input;
+      try{input=JSON.parse(await readBody(request,4096));}catch(error){if(error.status)throw error;throw issue(400,'Invalid device connection form.');}
+      const result=devices.redeem(input?.code,input?.label);
+      if(!result)throw issue(403,'The one-time code is invalid, expired, or no longer authorized.');
+      reply(201,'application/json',JSON.stringify(result));
+      return true;
+    }
+    function authenticate(){
+      const header=request.headers.authorization;
+      const principal=devices.authenticate(header?.startsWith('Bearer ')?header.slice(7):null);
+      if(!principal)throw issue(401,'Reconnect this device to your Studio account.');
+      return principal;
+    }
+    const principal=authenticate();
+    const guard=()=>{
+      if(authenticate().id!==principal.id)throw issue(403,'Device access changed.');
+    };
+    if(path.startsWith('/libraries/')&&libraries){
+      const answer=await libraries({path:path.slice('/libraries/'.length),method,principal,guard,request,url});
+      guard();
+      reply(answer.status,answer.headers.get('content-type')||'application/json',Buffer.from(await answer.arrayBuffer()));
+      return true;
+    }
+    if(path==='/device'&&method==='DELETE'){
+      devices.revoke(principal.owner,principal.id);
+      reply(200,'application/json','{}');
+      return true;
+    }
+    if(path==='/projects'&&method==='GET'){
+      reply(200,'application/json',JSON.stringify({projects:await storage.list(principal.owner,guard)}));
+      return true;
+    }
+    const id=path.startsWith('/projects/')?path.slice(10):null;
+    if(id&&theirUuid.test(id)&&method==='GET'){
+      const payload=await storage.read(principal.owner,id,guard);
+      guard();reply(200,'application/octet-stream',payload);
+      return true;
+    }
+    if(path==='/projects'&&method==='POST'||id&&theirUuid.test(id)&&method==='PUT'){
+      if(request.headers['content-type']!=='application/octet-stream')throw issue(415,'Choose an editable Studio file.');
+      const key=request.headers['idempotency-key'];
+      if(method==='POST'&&!theirUuid.test(key||''))throw issue(400,'Retry from the Windows Studio dashboard.');
+      const bytes=await readBody(request,uploadLimit);
+      guard();
+      const result=method==='POST'?await storage.create(principal.owner,key,bytes,guard):
+        await storage.update(principal.owner,id,bytes,guard);
+      reply(method==='POST'?201:200,'application/json',JSON.stringify(result));
+      return true;
+    }
+    throw issue(404,'Cloud device operation unavailable.');
+  };
+}
+

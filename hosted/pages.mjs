@@ -21,10 +21,15 @@ export function signIn(register=false,error='',guest=false,separate=false){
 export function projects(rows,hasDownload,roles={cloud:true}){
   return page('Your Projects','<div class="top"><h1>Your Projects</h1><form method="post" action="/logout"><button class="secondary">Sign out</button></form></div><nav><a href="/storage">Storage settings</a></nav>'+(roles.cloud?'<form class="create" method="post" action="/projects"><label>Project name<input name="name" maxlength="100" required></label><label>Start with<select name="model"><option value="custom">Blank project</option><option value="shed">Shed example and estimate</option></select></label><button>Create project</button></form><form data-storage-upload="/api/storage/import"><label>Open local Studio file<input name="project" type="file" accept=".studio" required></label><button>Import as cloud copy</button><p role="status"></p></form><script src="/hosted/workspace.js" defer></script>':'<p>Cloud storage is off for this account.</p><form action="/guest" method="post"><button>Open a temporary project</button></form>')+rows.map(p=>'<article><h2>'+esc(p.name)+'</h2><nav><a class="action" href="/p/'+p.id+'/design/?mode=edit">Open design</a><a href="/p/'+p.id+'/">Budget</a><a href="/p/'+p.id+'/design/">Viewer</a><a href="/p/'+p.id+'/api/storage/export">Download editable file</a></nav><details><summary>Continue from Windows</summary><p>Open this cloud project’s editable file in Windows before making local edits.</p><form data-storage-upload="/p/'+p.id+'/api/storage/update"><label>Updated Windows file<input name="project" type="file" accept=".studio" required></label><button>Update cloud project</button><p role="status"></p></form></details></article>').join('')+(hasDownload?'<p><a href="/download/windows">Download Studio for Windows</a></p>':''));
 }
-export function storagePage(roles,hasGuest){
+export function storagePage(roles,hasGuest,ai={},devices={}){
   return page('Storage settings','<h1>Storage settings</h1><p>'+(roles.cloud?'Cloud storage is enabled.':'Cloud storage is off. You can use a temporary guest project.')+'</p>'+
     (roles.cloud?(hasGuest?'<form method="post" action="/storage/claim"><button>Keep this guest project</button></form>':''):
     '<form method="post" action="/storage/redeem"><label>Cloud storage invitation<input name="invite" autocomplete="off" required></label><button>Use invitation</button></form>')+
+    (roles.cloud?'<section><h2>Connect Windows Studio</h2><p>Get a code here. Enter it in the Windows Project Dashboard under Cloud storage. Pairing alone leaves your projects on this device until you choose to sync.</p>'+
+      '<form method="post" action="/storage/device"><button name="action" value="issue">Get a Windows connection code</button></form>'+
+      (devices.pairing?'<p>One-time code, valid for ten minutes <code>'+esc(devices.pairing.code)+'</code></p>':'')+
+      (devices.list||[]).map(device=>'<form method="post" action="/storage/device"><input type="hidden" name="id" value="'+esc(device.id)+'"><span>'+esc(device.label)+'</span> <button name="action" value="revoke">Disconnect device</button></form>').join('')+'</section>':'')+
+    (ai.available?'<section><h2>Designer connections</h2><p>Connect a provider for use by this Studio account.</p><a href="/storage/models">Manage provider connections</a></section>':'')+
     (roles.admin?'':'<details><summary>First administrator invitation</summary><form method="post" action="/storage/admin-activation"><label>Administrator activation code<input name="invite" type="password" autocomplete="off" required></label><button>Activate administrator invitation</button></form></details>')+'<nav><a href="/projects">Your Projects</a>'+(roles.admin?'<a href="/admin/accounts">Manage accounts</a>':'')+'</nav>');
 }
 export function adminPage(rows,code){
@@ -32,7 +37,24 @@ export function adminPage(rows,code){
     '<form method="post" action="/admin/accounts"><button name="action" value="invite">Create cloud storage invitation</button></form><form method="post" action="/admin/accounts"><label>Email for new account<input type="email" name="email" required></label><label><input type="checkbox" name="cloud" value="yes">Enable cloud storage</label><button name="action" value="add">Add account</button></form>'+
     rows.map(row=>'<article><h2>'+esc(row.login)+'</h2><p>'+(row.cloud?'Cloud storage enabled':'Cloud storage off')+(row.admin?' · Administrator':'')+(row.pending?' · Pending activation':'')+(row.disabled?' · Disabled':'')+
       '</p><form method="post" action="/admin/accounts"><input name="target" type="hidden" value="'+esc(row.id)+'"><button name="action" value="'+(row.cloud?'revoke">Revoke cloud storage':'grant">Grant cloud storage')+
-      '</button><button name="action" value="'+(row.disabled?'enable">Enable account':'disable">Disable account')+'</button></form></article>').join('')+
+      '</button><button name="action" value="'+(row.disabled?'enable">Enable account':'disable">Disable account')+'</button>'+
+      '<button name="action" value="'+(row.personal?'personal-off">Turn off personal provider access':'personal-on">Allow personal providers')+'</button>'+
+      '<button name="action" value="'+(row.operator?'operator-off">Turn off Studio AI access':'operator-on">Allow Studio AI')+'</button></form>'+
+      (row.admin?'':'<details><summary>Remove account sign-in</summary><p>Ends access, disconnects the account, and retains its saved projects and libraries privately.</p><form method="post" action="/admin/accounts">'+
+      '<input name="target" type="hidden" value="'+esc(row.id)+'"><label>Type this account’s email<input type="email" name="confirmation" required></label>'+
+      '<button name="action" value="remove">Remove sign-in and retain work</button></form></details>')+'</article>').join('')+
     '<nav><a href="/storage">Storage settings</a></nav>');
+}
+export function modelSettingsPage(models,status){
+  return page('Designer connections','<h1>Designer connections</h1><p>Keys are saved for this account. Test connection sends one short message without project content. Your provider may charge for the test.</p>'+
+    (status?'<p role="status">'+esc(status)+'</p>':'')+
+    ['OpenAI','Claude'].map((name,index)=>{
+      const route=index?'anthropic':'openai',model=models[index];
+      return '<section><h2>'+name+'</h2><p>'+esc(model.status)+'</p><form method="post" action="/storage/models">'+
+        '<input name="route" type="hidden" value="'+route+'"><label>'+name+' API key<input type="password" name="code" autocomplete="off" required></label>'+
+        '<label>Model ID<input type="text" name="model" maxlength="128" value="'+esc(model.model||'')+'"></label><button name="action" value="connect">Connect '+name+'</button></form>'+
+        (model.available?'<form method="post" action="/storage/models"><input name="route" type="hidden" value="'+route+'">'+
+          '<button name="action" value="test">Test connection</button><button name="action" value="disconnect">Disconnect '+name+'</button></form>':'')+'</section>';
+    }).join('')+'<nav><a href="/storage">Storage settings</a></nav>');
 }
 export function failure(message){return page('Studio', '<h1>Studio</h1><p role="alert">'+esc(message)+'</p><nav><a href="/">Open Studio</a><a href="/login">Sign in</a></nav>');}
