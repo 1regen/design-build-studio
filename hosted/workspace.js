@@ -1,5 +1,17 @@
 // A return from browser history must revalidate the session before showing a private document.
 window.addEventListener('pageshow', event => { if(event.persisted)location.reload(); });
+for(const importer of document.querySelectorAll('[data-storage-upload]'))importer.addEventListener('submit',async event=>{
+  event.preventDefault();
+  const file=importer.elements.project.files[0],button=importer.querySelector('button'),status=importer.querySelector('[role="status"]');
+  if(!file||button.disabled)return;
+  button.disabled=true;status.textContent='Opening project…';
+  try{
+    const response=await fetch(importer.dataset.storageUpload,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});
+    const result=await response.json();
+    if(!response.ok)throw Error(result.error);
+    location.assign(result.url);
+  }catch(error){status.textContent=error.message||'Studio could not open this file.';button.disabled=false;}
+});
 const url = new URL(location.href);
 const project = url.pathname.match(/^\/p\/([a-f0-9-]{36})\//)?.[1];
 if(project){

@@ -1,11 +1,11 @@
 {
-  "edition": "2026-12-07.guide.1",
-  "sha256": "b2828f3d5bf2df6e15e08aad2e04cd7e038d7e731c6fe7118f4f39db3b3dfea9",
-  "bytes": 256625743,
-  "download": "https://github.com/1regen/design-build-studio/releases/download/2026-12-07.guide.1/Design-and-Build-Studio-2026-12-07.guide.1-Windows-x64.zip",
+  "edition": "2026-12-08.workspace.1",
+  "sha256": "f0653e07d67c801cdb2b6d1ce3ce98b51c6bcb1918a6219999a6cbda22ec8d31",
+  "bytes": 257211096,
+  "download": "https://github.com/1regen/design-build-studio/releases/download/2026-12-08.workspace.1/Design-and-Build-Studio-2026-12-08.workspace.1-Windows-x64.zip",
   "publicContent": {
     "seed": "2b16d80759ed170ec03922e9565fe01e643c4293e97cb7aa858095b37099cccc",
     "inventory": "de8d254f152a891c10c9a656bd741fcef2e6a36e455af9d472668414c5ff6860",
-    "catalogue": "85b97b8adf94766366e8177cfd0b4e53fdd85d291eaf73572b45a958d6d1689e"
+    "catalogue": "2539b3db7e6ba7e604bf46e1a81967208e1ca54b845105d3cb4eb86d6677f7e8"
   }
 }

@@ -27,13 +27,15 @@ export function projectServices(root,data) {
   const active=new Map(),limit=Number(process.env.STUDIO_MAX_PROJECT_SERVICES||3);
   if(!Number.isInteger(limit)||limit<1||limit>4)throw Error('Choose 1–4 project services.');
   function start(project) {
+    if(!/^[a-f0-9-]{36}$/.test(project.owner))throw new Problem(400,'Invalid project owner.');
     const folder=join(data,'projects',project.id);
     const env={NODE_ENV:'production',SHED_BUDGET_PORT:'0',STUDIO_PROJECT_DIR:folder,
-      STUDIO_PROJECT_ID:project.model==='shed'?'shed':project.id, STUDIO_PROJECT_NAME:project.name,
+      STUDIO_PROJECT_ID:project.source||(project.model==='shed'?'shed':project.id), STUDIO_PROJECT_NAME:project.name,
+      STUDIO_COMPONENT_CATALOGUE_DIR:join(data,'account-libraries',project.owner),
       STUDIO_WORKSPACE_ID:project.id,STUDIO_WORKSPACE_NAME:project.name,STUDIO_HUB_PORT:'1'};
     if(process.env.SystemRoot)env.SystemRoot=process.env.SystemRoot;
     const child=fork(new URL('./child.mjs',import.meta.url),[join(root,'budget/server.mjs')],{cwd:root,env,silent:true,windowsHide:true,execArgv:['--max-old-space-size=192']});
-    const service={child,users:0,touched:Date.now(),ready:null};
+    const service={child,owner:project.owner,users:0,touched:Date.now(),ready:null};
     service.ready=new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{child.kill();reject(new Problem(503,'Project startup timed out.'));},45000);
       let banner='';
@@ -53,6 +55,11 @@ export function projectServices(root,data) {
   return {
     async use(project,run){
       let svc=active.get(project.id);
+      if(svc&&svc.owner!==project.owner){
+        if(svc.users)throw new Problem(503,'Project ownership has changed. Try again shortly.');
+        await this.release(project.id);
+        svc=active.get(project.id);
+      }
       if(!svc){
         if(active.size>=limit){
           const idle=[...active].filter(([,s])=>!s.users&&Date.now()-s.touched>1000).sort((a,b)=>a[1].touched-b[1].touched)[0];
@@ -81,7 +88,7 @@ const methods=new Map(Object.entries({
   '/api/design':'GET','/api/design-edit':'GET POST','/api/design-budget':'GET POST','/api/design-library':'GET POST',
   '/api/foundation':'GET PUT','/api/foundation-measurements':'GET','/api/dialogue':'GET','/api/dialogue/turn':'POST',
   '/api/dialogue/dome-study':'GET POST','/api/dialogue/drawing-links':'GET POST','/api/dialogue/sketches':'GET POST',
-  '/api/dialogue/evidence':'POST','/api/dialogue/sources':'POST','/api/dialogue/source':'GET','/api/dialogue/design-import':'POST',
+  '/api/dialogue/evidence':'POST','/api/dialogue/library-receipt':'POST','/api/dialogue/sources':'POST','/api/dialogue/source':'GET','/api/dialogue/design-import':'POST',
 }));
 export function permitted(path,method) {
   if(path.startsWith('/api/'))return methods.get(path)?.split(' ').includes(method)===true;
@@ -90,7 +97,7 @@ export function permitted(path,method) {
 
 // Adapt trusted application code and markup only. Project JSON, uploaded sources and generated model data are opaque.
 export function browserAsset(path,type,raw,id,draftScope){
-  if(path==='/design/model.js'||!/(javascript|text\/html|text\/css)/i.test(type))return raw;
+  if(path==='/design/model.js'||path==='/assemblies/atlas/saved.mjs'||!/(javascript|text\/html|text\/css)/i.test(type))return raw;
   let text=raw.toString('utf8');
   const base='/p/'+id;
   // Only first-party root route literals are scoped. External and relative URLs retain their original meanings.
@@ -125,9 +132,12 @@ export function checkSpace(data,id,guest,bytes=0){
   const parent=join(data,'projects'),projectSize=sqliteSize(join(parent,id,'project.sqlite'));
   if(projectSize+bytes>(guest?16:192)*mib)throw new Problem(507,guest?'This guest project is full. Keep it in an account to continue.':'This project has reached its storage allowance.');
   if(free<768*mib+bytes)throw new Problem(507,'Studio storage is low. Please try saving later.');
-  let used=sqliteSize(join(data,'accounts.sqlite'));
+  let used=sqliteSize(join(data,'accounts.sqlite'))+sqliteSize(join(data,'assemblies.sqlite'));
   if(existsSync(parent))for(const entry of readdirSync(parent,{withFileTypes:true})){
     if(entry.isDirectory())used+=sqliteSize(join(parent,entry.name,'project.sqlite'));
   }
+  const libraries=join(data,'account-libraries');
+  if(existsSync(libraries))for(const entry of readdirSync(libraries,{withFileTypes:true}))
+    if(entry.isDirectory())used+=sqliteSize(join(libraries,entry.name,'component-catalogue.sqlite'));
   if(used+bytes>3*1024*mib)throw new Problem(507,'Studio storage is full. Existing projects can still open.');
 }
