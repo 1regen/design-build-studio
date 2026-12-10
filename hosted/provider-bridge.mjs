@@ -58,7 +58,9 @@ export async function hostedProviders({accounts,adapter,readBody,masterKey,opera
         if(!allowance)throw new Problem(503,'Studio AI call limits are unavailable.');
         allowance.use(owner);
       }
-      return await adapter.readPersonalProvider(cred.route,cred,payload,request);
+      const result=await adapter.readPersonalProvider(cred.route,cred,payload,request);
+      const provider=label(cred.route);
+      return {...result,readerLabel:route==='managed'?'Studio AI · '+provider:provider};
     }finally{concurrency--;}
   }
   async function changeOperator(run){
@@ -95,6 +97,12 @@ export async function hostedProviders({accounts,adapter,readBody,masterKey,opera
   const bridge='http://127.0.0.1:'+server.address().port;
   return {
     offering, operatorStatus,
+    async readLibrary(owner,route,payload,current){
+      if(!current())throw new Problem(403,'Sign in again to use this Designer connection.');
+      const result=await providerReading(owner,route,payload);
+      if(!current()||!offering(owner,route))throw new Problem(403,'This Designer connection changed. Check your current access.');
+      return result;
+    },
     register(project){
       const token=randomBytes(32).toString('base64url');
       tokens.set(token,project);

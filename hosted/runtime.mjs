@@ -116,7 +116,7 @@ export function browserAsset(path,type,raw,id,draftScope,ai={}){
     text=text.replace(/<option value="(plan|managed|connected|openai|anthropic)">[^<]*<\/option>/g,(option,name)=>supported.has(name)?option:'')
       .replaceAll("'studio.reader'",JSON.stringify('studio.hosted.reader.'+draftScope))
       .replace("const chosen=localStorage.getItem("+JSON.stringify('studio.hosted.reader.'+draftScope)+");",
-        'const choice=localStorage.getItem('+JSON.stringify('studio.hosted.reader.'+draftScope)+');const chosen='+JSON.stringify([...supported])+'.includes(choice)?choice:"offline";')
+        'const choice=localStorage.getItem('+JSON.stringify('studio.hosted.reader.'+draftScope)+');const chosen='+JSON.stringify([...supported])+'.includes(choice)?choice:null;')
       .replace("reader.querySelector('[value=connected]').disabled=!j.connected;","")
       .replace('<option value="offline">Offline</option>','<option value="offline">Built-in project reader</option>')
       .replace('<option value="openai">OpenAI API key</option>','<option value="openai">My OpenAI connection</option>')

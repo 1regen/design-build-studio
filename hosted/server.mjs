@@ -56,7 +56,15 @@ const {intakeBytes,mergeSources}=await import(pathToFileURL(join(root,'studio','
 const componentPath=join(root,'budget','standalone-catalogue.mjs');
 const standaloneCatalogue=existsSync(componentPath)?(await import(pathToFileURL(componentPath))).serveComponentCatalogue:null;
 const libraryJournalFile=join(root,'studio','dialogue','library-conversation-store.mjs');
-let libraryJournalDb,libraryJournal;
+let libraryJournalDb,libraryJournal,temporaryLibraryDb,temporaryLibrary;
+const temporaryScopes=new Map(),temporaryLifetime=30*60*1000;
+function clearLibraryScope(scope){
+  if(!temporaryScopes.delete(scope))return;
+  temporaryLibraryDb.prepare('DELETE FROM library_conversation WHERE scope=?').run(scope);
+}
+function expireLibraryScopes(){
+  for(const [scope,until] of temporaryScopes)if(until<=Date.now())clearLibraryScope(scope);
+}
 let publicAtlas;
 async function atlasAsset(path){
   if(!path.startsWith('/assemblies/atlas/'))return null;
@@ -129,9 +137,15 @@ if(standaloneCatalogue&&assemblyLibrary&&existsSync(libraryJournalFile)){
     saveCatalogue:(owner,input)=>{checkSpace(data,'new',Boolean(accounts.guestInfo(owner)));return privateComponents(owner,input);},
     saveAssembly:(owner,input)=>{checkSpace(data,'new',Boolean(accounts.guestInfo(owner)));return privateAssemblies(owner,input);}
   });
+  temporaryLibraryDb=new DatabaseSync(':memory:');
+  const requireCloud=()=>{throw new Problem(403,'Saving a reusable library entry requires cloud storage. You can ask questions in this temporary conversation.');};
+  temporaryLibrary=openLibraryConversations(temporaryLibraryDb,{
+    readCatalogue:async()=>(await standaloneCatalogue(new Request(new URL('/components/catalogue.json',origin)),{directory:null,editable:false})).json(),
+    readAssemblies:()=>[],saveCatalogue:requireCloud,saveAssembly:requireCloud
+  });
 }
 const commit=process.env.RENDER_GIT_COMMIT;
-const health=JSON.stringify({status:'ok',gateway:'2026-12-10.ai.1',studioRelease:releaseInfo.studioRelease,
+const health=JSON.stringify({status:'ok',gateway:'2026-12-10.ai.2',studioRelease:releaseInfo.studioRelease,
   ...(/^[a-f0-9]{7,64}$/i.test(commit||'')?{gitCommit:commit}:{})});
 let trafficGate;
 if(process.env.STUDIO_TRAFFIC_MODULE){
@@ -181,6 +195,7 @@ const operatorSetup=providerSetup(process.env.STUDIO_OPERATOR_PROVIDER_SETUP);
 const publicPolicy="default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 let sweeping=false;
 async function sweep(){
+  expireLibraryScopes();
   if(sweeping)return;
   sweeping=true;
   try{
@@ -463,7 +478,7 @@ const server=createServer(async(req,res)=>{
       const setup=adminSetup?.browser(authority,readCookie)&&req.headers['content-type']?.startsWith('application/x-www-form-urlencoded')&&
         (await form()).continueSetup==='yes';
       if(account)accounts.endBrowserProjects(account,browserScope);
-      accounts.logout(session);await sweep();
+      accounts.logout(session);clearLibraryScope(browserScope);await sweep();
       return redirect(setup?'/login?signed-out=1&setup=administrator':'/login?signed-out=1',
         {'Set-Cookie':cookie('',0),'Clear-Site-Data':'"cache"'});
     }
@@ -518,17 +533,34 @@ const server=createServer(async(req,res)=>{
       return;
     }
     if(u.pathname==='/api/library-conversation'&&libraryJournal){
-      const owner=roles.cloud?account:info&&guest;
-      if(!owner)throw new Problem(401,'Sign in with cloud storage or start a private temporary session.');
-      if(reading)return reply(200,'application/json',JSON.stringify(libraryJournal.read(owner)));
+      const owner=account||(info&&guest);
+      if(!owner)throw new Problem(401,'Sign in or start a private temporary session.');
+      const temporary=Boolean(account&&!roles.cloud);
+      const scope=temporary?browserScope:owner;
+      const active=()=>account?accounts.user(session)===owner&&Boolean(accounts.access(owner).cloud)===!temporary:accounts.user(guestSession)===owner;
+      if(!scope||!active())throw new Problem(403,'Library access changed. Sign in again.');
+      const journal=temporary?temporaryLibrary:libraryJournal;
+      const readers=account?['managed','openai','anthropic'].filter(route=>providers?.offering(account,route)):[];
+      const states=await Promise.all(readers.map(async route=>[route,await providers.settings(account,{route,action:'status'})]));
+      const metadata={readers,readerStates:Object.fromEntries(states),temporary,...(account&&{readerPreference:'studio.hosted.reader.'+browserScope})};
+      expireLibraryScopes();
+      if(reading)return reply(200,'application/json',JSON.stringify({...journal.read(scope),...metadata}));
       if(method!=='POST'||!req.headers['content-type']?.startsWith('application/json'))throw new Problem(415,'Use the library chat form.');
       return await saving(owner,async()=>{
-        const bytes=await readBody(req,owner===guest?4*1024*1024:intakeBytes);
-        checkSpace(data,'new',owner===guest,bytes.length);
+        const bytes=await readBody(req,temporary?32*1024:owner===guest?4*1024*1024:intakeBytes);
+        if(!temporary)checkSpace(data,'new',owner===guest,bytes.length);
         let input;try{input=JSON.parse(bytes);}catch{throw new Problem(400,'Invalid library message.');}
-        if(accounts.user(owner===guest?guestSession:session)!==owner)throw new Problem(403,'Library access changed.');
-        const answer=await libraryJournal.turn(owner,input);
-        return reply(200,'application/json',JSON.stringify(answer));
+        if(!active())throw new Problem(403,'Library access changed. Sign in again.');
+        if(input?.reader&&input.reader!=='offline'&&!readers.includes(input.reader))
+          throw new Problem(403,'Choose a Designer connection available to this account.');
+        if(temporary){
+          if(input?.files?.length)throw new Problem(400,'Open a project to use files with Designer.');
+          if(!temporaryScopes.has(scope)&&temporaryScopes.size>=128)throw new Problem(429,'Temporary library conversations are busy. Try again later.');
+          temporaryScopes.set(scope,Date.now()+temporaryLifetime);
+        }
+        const answer=await journal.turn(scope,input,{readConnected:(route,payload)=>providers.readLibrary(account,route,payload,active)});
+        if(!active())throw new Problem(403,'Library access changed. Sign in again.');
+        return reply(200,'application/json',JSON.stringify({...answer,...metadata}));
       });
     }
     if(u.pathname==='/api/project-intake'&&method==='POST'&&startPage){
@@ -740,7 +772,7 @@ function close(){
   clearInterval(sweepTimer);
   const deadline=setTimeout(()=>server.closeAllConnections(),10000);
   deadline.unref();
-  server.close(()=>{clearTimeout(deadline);services.close();providers?.close();accounts.close();assemblyDb?.close();libraryJournalDb?.close();process.exit(0);});
+  server.close(()=>{clearTimeout(deadline);services.close();providers?.close();accounts.close();assemblyDb?.close();libraryJournalDb?.close();temporaryLibraryDb?.close();process.exit(0);});
   server.closeIdleConnections();
 }
 process.once('SIGTERM',close);process.once('SIGINT',close);process.on('message',m=>{if(m==='shutdown')close();});
