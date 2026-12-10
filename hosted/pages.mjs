@@ -30,6 +30,10 @@ export function storagePage(roles,hasGuest,ai={},devices={}){
       '<form method="post" action="/storage/device"><button name="action" value="issue">Get a Windows connection code</button></form>'+
       (devices.pairing?'<p>One-time code, valid for ten minutes <code>'+esc(devices.pairing.code)+'</code></p>':'')+
       (devices.list||[]).map(device=>'<form method="post" action="/storage/device"><input type="hidden" name="id" value="'+esc(device.id)+'"><span>'+esc(device.label)+'</span> <button name="action" value="revoke">Disconnect device</button></form>').join('')+'</section>':'')+
+    (ai.operator?'<section id="windows-studio-ai"><h2>Studio AI on Windows</h2><p>Generate a code, then open the Windows Project Dashboard and connect Studio AI. This connection only authorizes Designer Chat.</p>'+
+      '<form method="post" action="/storage/device"><button name="action" value="issue-designer">Get a Windows AI connection code</button></form>'+
+      (devices.designerPairing?'<p>One-time AI code, valid for ten minutes <code>'+esc(devices.designerPairing.code)+'</code></p>':'')+
+      (devices.designerList||[]).map(device=>'<form method="post" action="/storage/device"><input type="hidden" name="id" value="'+esc(device.id)+'"><span>'+esc(device.label)+'</span> <button name="action" value="revoke-designer">Disconnect AI device</button></form>').join('')+'</section>':'')+
     (ai.available?'<section><h2>Designer connections</h2><p>Connect your own provider, or check whether Studio AI is available for your account.</p><a href="/storage/models">AI connections</a></section>':'')+
     (roles.admin?'':'<details><summary>First administrator invitation</summary><form method="post" action="/storage/admin-activation"><label>Administrator activation code<input name="invite" type="password" autocomplete="off" required></label><button>Activate administrator invitation</button></form></details>')+'<nav><a href="/projects">Your Projects</a>'+(roles.admin?'<a href="/admin/accounts">Manage accounts</a>':'')+'</nav>');
 }
@@ -48,7 +52,7 @@ export function adminPage(rows,code){
 export function modelSettingsPage(models,status,error='',managed=null,admin=false){
   return page('AI connections','<h1>AI connections</h1><p>Connect an API key to use your own provider in Studio Chat. Your provider bills your account. Test connection sends one short message without project data.</p>'+
     (status?'<p role="status">'+esc(status)+'</p>':'')+(error?'<p role="alert">'+esc(error)+'</p>':'')+
-    (managed?'<section><h2>Studio AI</h2><p>'+esc(managed.status)+'</p></section>':'')+
+    (managed?'<section><h2>Studio AI</h2><p>'+esc(managed.status)+'</p><p><a href="/storage#windows-studio-ai">Connect Studio AI on Windows</a></p></section>':'')+
     (admin?'<p><a href="/admin/ai">Configure Studio AI</a></p>':'')+
     ['OpenAI','Claude'].map((name,index)=>{
       const route=index?'anthropic':'openai',model=models[index];

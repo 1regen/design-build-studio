@@ -3,7 +3,7 @@ const theirUuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const issue=(status,message)=>Object.assign(new Error(message),{status});
 
 // Windows uses a scoped bearer token. Browser sign-in cookies never authorize this route.
-export function deviceRoutes({devices,storage,libraries,readBody,uploadLimit}){
+export function deviceRoutes({devices,storage,libraries,designer,readBody,uploadLimit}){
   return async function route({request,url,reply}){
     if(!url.pathname.startsWith(prefix+'/'))return false;
     if(request.headers.origin)throw issue(403,'Connect from the Windows Studio dashboard.');
@@ -12,7 +12,7 @@ export function deviceRoutes({devices,storage,libraries,readBody,uploadLimit}){
       if(request.headers['content-type']!=='application/json')throw issue(415,'Send the device connection form.');
       let input;
       try{input=JSON.parse(await readBody(request,4096));}catch(error){if(error.status)throw error;throw issue(400,'Invalid device connection form.');}
-      const result=devices.redeem(input?.code,input?.label);
+      const result=devices.redeem(input?.code,input?.label,input?.purpose);
       if(!result)throw issue(403,'The one-time code is invalid, expired, or no longer authorized.');
       reply(201,'application/json',JSON.stringify(result));
       return true;
@@ -25,17 +25,41 @@ export function deviceRoutes({devices,storage,libraries,readBody,uploadLimit}){
     }
     const principal=authenticate();
     const guard=()=>{
-      if(authenticate().id!==principal.id)throw issue(403,'Device access changed.');
+      const active=authenticate();
+      if(active.id!==principal.id||active.purpose!==principal.purpose)throw issue(403,'Device access changed.');
     };
+    if(path==='/designer/status'&&method==='GET'&&designer){
+      guard();
+      const status=await designer.status(principal.owner);
+      guard();
+      reply(200,'application/json',JSON.stringify(status));
+      return true;
+    }
+    if(path==='/designer/turn'&&method==='POST'&&designer){
+      if(request.headers['content-type']!=='application/json')throw issue(415,'Send the Windows Designer message.');
+      let input;
+      try{input=JSON.parse(await readBody(request,uploadLimit));}
+      catch(error){if(error.status)throw error;throw issue(400,'Invalid Windows Designer message.');}
+      const payload=input?.request;
+      if(typeof payload?.instructions!=='string'||!Array.isArray(payload.input)||!payload.input.length)
+        throw issue(400,'Send a prepared Windows Designer message.');
+      if(payload.tools?.length)throw issue(400,'Web research requires your own provider connection.');
+      guard();
+      const answer=await designer.turn(principal.owner,{instructions:payload.instructions,input:payload.input},guard);
+      guard();
+      reply(200,'application/json',JSON.stringify(answer));
+      return true;
+    }
+    if(path==='/device'&&method==='DELETE'){
+      devices.revoke(principal.owner,principal.id,principal.purpose);
+      reply(200,'application/json','{}');
+      return true;
+    }
+    if(principal.purpose==='designer')throw issue(403,'This Windows connection is for Studio AI.');
     if(path.startsWith('/libraries/')&&libraries){
       const answer=await libraries({path:path.slice('/libraries/'.length),method,principal,guard,request,url});
       guard();
       reply(answer.status,answer.headers.get('content-type')||'application/json',Buffer.from(await answer.arrayBuffer()));
-      return true;
-    }
-    if(path==='/device'&&method==='DELETE'){
-      devices.revoke(principal.owner,principal.id);
-      reply(200,'application/json','{}');
       return true;
     }
     if(path==='/projects'&&method==='GET'){

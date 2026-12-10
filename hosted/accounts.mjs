@@ -88,7 +88,9 @@ export function openAccounts(dir) {
     if(!roles.admin||roles.disabled)throw new Problem(403,'Administrator access required.');
   }
   function guestInfo(user){return sql('SELECT until FROM guests WHERE owner=?').get(user);}
-  const devices=openCloudDevices({db,transaction,canUseCloud:owner=>{const a=access(owner);return a.cloud&&!a.disabled&&!retired(owner);}});
+  const devices=openCloudDevices({db,transaction,
+    canUseCloud:owner=>{const a=access(owner);return a.cloud&&!a.disabled&&!retired(owner);},
+    canUseDesigner:owner=>aiAccess(owner).operator});
   function aiAccess(owner){
     const enabled=Boolean(owner&&sql('SELECT 1 FROM users WHERE id=?').get(owner)&&!guestInfo(owner)&&!access(owner).disabled&&!retired(owner));
     const row=enabled&&sql('SELECT operator FROM account_ai_access WHERE owner=?').get(owner);
@@ -136,6 +138,7 @@ export function openAccounts(dir) {
         sql('INSERT INTO account_ai_access(owner) VALUES(?) ON CONFLICT(owner) DO NOTHING').run(target);
         sql('UPDATE account_ai_access SET '+field+'=? WHERE owner=?').run(Number(enabled),target);
       });
+      if(field==='operator'&&!enabled)devices.revokeAll(target,'designer');
     },
     removeSignIn(actor,target,confirmation,isBusy){
       transaction(()=>{
@@ -241,7 +244,8 @@ export function openAccounts(dir) {
         sql('UPDATE account_access SET '+changes[action]+' WHERE user=?').run(target);
         if(action==='disable')sql('DELETE FROM sessions WHERE user=?').run(target);
       });
-      if(action==='revoke'||action==='disable')devices.revokeAll(target);
+      if(action==='revoke')devices.revokeAll(target,'cloud');
+      if(action==='disable')devices.revokeAll(target);
     },
     adminInvite(actor){requireAdmin(actor);return this.invite();},
     addAccount(actor,email,cloud){

@@ -97,7 +97,7 @@ export async function hostedProviders({accounts,adapter,readBody,masterKey,opera
   const bridge='http://127.0.0.1:'+server.address().port;
   return {
     offering, operatorStatus,
-    async readLibrary(owner,route,payload,current){
+    async readForAccount(owner,route,payload,current){
       if(!current())throw new Problem(403,'Sign in again to use this Designer connection.');
       const result=await providerReading(owner,route,payload);
       if(!current()||!offering(owner,route))throw new Problem(403,'This Designer connection changed. Check your current access.');

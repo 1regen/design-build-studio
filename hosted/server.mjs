@@ -145,7 +145,7 @@ if(standaloneCatalogue&&assemblyLibrary&&existsSync(libraryJournalFile)){
   });
 }
 const commit=process.env.RENDER_GIT_COMMIT;
-const health=JSON.stringify({status:'ok',gateway:'2026-12-10.ai.2',studioRelease:releaseInfo.studioRelease,
+const health=JSON.stringify({status:'ok',gateway:'2026-12-10.ai.4',studioRelease:releaseInfo.studioRelease,
   ...(/^[a-f0-9]{7,64}$/i.test(commit||'')?{gitCommit:commit}:{})});
 let trafficGate;
 if(process.env.STUDIO_TRAFFIC_MODULE){
@@ -257,7 +257,11 @@ async function deviceLibrary({path,method,principal,guard,request,url}){
   };
   return method==='POST'?saving(owner,perform):perform();
 }
-const handleDevice=deviceRoutes({devices:accounts.devices,libraries:deviceLibrary,readBody,uploadLimit:cap,storage:{...storage,
+const deviceDesigner=providers&&{
+  status:owner=>providers.settings(owner,{route:'managed',action:'status'}),
+  turn:(owner,payload,guard)=>providers.readForAccount(owner,'managed',payload,()=>{guard();return true;})
+};
+const handleDevice=deviceRoutes({devices:accounts.devices,libraries:deviceLibrary,designer:deviceDesigner,readBody,uploadLimit:cap,storage:{...storage,
   create:(owner,...args)=>saving(owner,()=>storage.create(owner,...args)),
   update:(owner,...args)=>saving(owner,()=>storage.update(owner,...args))
 }});
@@ -405,8 +409,16 @@ const server=createServer(async(req,res)=>{
     }
     if(u.pathname==='/api/account'&&reading)
       return reply(200,'application/json',JSON.stringify({signedIn:Boolean(account),cloud:roles.cloud,admin:roles.admin}));
+    function accountStorage(pairing,purpose){
+      const operator=accounts.aiAccess(account).operator;
+      return storagePage(roles,Boolean(info),{available:providers?.offering(account,'openai'),operator},{
+        list:roles.cloud?accounts.devices.list(account):[],
+        designerList:operator?accounts.devices.list(account,'designer'):[],
+        pairing:purpose==='cloud'?pairing:undefined,designerPairing:purpose==='designer'?pairing:undefined
+      });
+    }
     if(u.pathname==='/storage'&&reading)
-      return account?hostedPage(200,storagePage(roles,Boolean(info),{available:providers?.offering(account,'openai')},{list:accounts.devices.list(account)})):redirect('/login');
+      return account?hostedPage(200,accountStorage()):redirect('/login');
     if(u.pathname==='/storage/models'||u.pathname==='/admin/ai'){
       if(!account)return redirect('/login');
       const shared=u.pathname==='/admin/ai';
@@ -434,15 +446,18 @@ const server=createServer(async(req,res)=>{
       return hostedPage(http,modelSettingsPage(models,status,error,managed,roles.admin));
     }
     if(u.pathname==='/storage/device'&&method==='POST'){
-      if(!account||!roles.cloud)throw new Problem(403,'Cloud storage is required to connect a device.');
+      if(!account)throw new Problem(403,'Sign in to manage Windows devices.');
       const {action,id}=await form();
       if(accounts.user(session)!==account)throw new Problem(403,'Sign in again to manage devices.');
-      if(action==='issue'){
-        const pairing=accounts.devices.issue(account);
-        if(!pairing)throw new Problem(403,'Cloud storage access changed.');
-        return hostedPage(200,storagePage(roles,Boolean(info),{available:providers?.offering(account,'openai')},{list:accounts.devices.list(account),pairing}));
+      const purpose=action==='issue-designer'||action==='revoke-designer'?'designer':'cloud';
+      const allowed=purpose==='designer'?accounts.aiAccess(account).operator:accounts.access(account).cloud;
+      if(!allowed)throw new Problem(403,purpose==='designer'?'Studio AI access is required to connect this device.':'Cloud storage is required to connect this device.');
+      if(action==='issue'||action==='issue-designer'){
+        const pairing=accounts.devices.issue(account,purpose);
+        if(!pairing)throw new Problem(403,'Windows device access changed.');
+        return hostedPage(200,accountStorage(pairing,purpose));
       }
-      if(action!=='revoke'||!accounts.devices.revoke(account,id))throw new Problem(404,'Device unavailable.');
+      if(!['revoke','revoke-designer'].includes(action)||!accounts.devices.revoke(account,id,purpose))throw new Problem(404,'Device unavailable.');
       return redirect('/storage');
     }
     if(u.pathname==='/storage/admin-activation'&&method==='POST'){
@@ -558,7 +573,7 @@ const server=createServer(async(req,res)=>{
           if(!temporaryScopes.has(scope)&&temporaryScopes.size>=128)throw new Problem(429,'Temporary library conversations are busy. Try again later.');
           temporaryScopes.set(scope,Date.now()+temporaryLifetime);
         }
-        const answer=await journal.turn(scope,input,{readConnected:(route,payload)=>providers.readLibrary(account,route,payload,active)});
+        const answer=await journal.turn(scope,input,{readConnected:(route,payload)=>providers.readForAccount(account,route,payload,active)});
         if(!active())throw new Problem(403,'Library access changed. Sign in again.');
         return reply(200,'application/json',JSON.stringify({...answer,...metadata}));
       });
