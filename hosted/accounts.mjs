@@ -90,7 +90,8 @@ export function openAccounts(dir) {
   function guestInfo(user){return sql('SELECT until FROM guests WHERE owner=?').get(user);}
   const devices=openCloudDevices({db,transaction,
     canUseCloud:owner=>{const a=access(owner);return a.cloud&&!a.disabled&&!retired(owner);},
-    canUseDesigner:owner=>aiAccess(owner).operator});
+    canUseDesigner:owner=>aiAccess(owner).operator,
+    canPublish:owner=>{const roles=access(owner);return roles.admin&&!roles.disabled&&!retired(owner);}});
   function aiAccess(owner){
     const enabled=Boolean(owner&&sql('SELECT 1 FROM users WHERE id=?').get(owner)&&!guestInfo(owner)&&!access(owner).disabled&&!retired(owner));
     const row=enabled&&sql('SELECT operator FROM account_ai_access WHERE owner=?').get(owner);

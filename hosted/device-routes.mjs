@@ -3,7 +3,7 @@ const theirUuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const issue=(status,message)=>Object.assign(new Error(message),{status});
 
 // Windows uses a scoped bearer token. Browser sign-in cookies never authorize this route.
-export function deviceRoutes({devices,storage,libraries,designer,readBody,uploadLimit}){
+export function deviceRoutes({devices,storage,libraries,designer,publication,readBody,uploadLimit}){
   return async function route({request,url,reply}){
     if(!url.pathname.startsWith(prefix+'/'))return false;
     if(request.headers.origin)throw issue(403,'Connect from the Windows Studio dashboard.');
@@ -28,14 +28,14 @@ export function deviceRoutes({devices,storage,libraries,designer,readBody,upload
       const active=authenticate();
       if(active.id!==principal.id||active.purpose!==principal.purpose)throw issue(403,'Device access changed.');
     };
-    if(path==='/designer/status'&&method==='GET'&&designer){
+    if(principal.purpose!=='publication'&&path==='/designer/status'&&method==='GET'&&designer){
       guard();
       const status=await designer.status(principal.owner);
       guard();
       reply(200,'application/json',JSON.stringify(status));
       return true;
     }
-    if(path==='/designer/turn'&&method==='POST'&&designer){
+    if(principal.purpose!=='publication'&&path==='/designer/turn'&&method==='POST'&&designer){
       if(request.headers['content-type']!=='application/json')throw issue(415,'Send the Windows Designer message.');
       let input;
       try{input=JSON.parse(await readBody(request,uploadLimit));}
@@ -55,6 +55,15 @@ export function deviceRoutes({devices,storage,libraries,designer,readBody,upload
       reply(200,'application/json','{}');
       return true;
     }
+    if(path.startsWith('/publication/')&&publication&&principal.purpose==='publication'){
+      const operation=path.slice('/publication/'.length);
+      if(!(method==='GET'&&operation==='capabilities'||method==='POST'&&['components','assemblies'].includes(operation)))
+        throw issue(405,'Use the Windows publishing controls.');
+      const answer=await publication({request,url,operation,principal,guard});
+      reply(answer.status,'application/json',Buffer.from(await answer.arrayBuffer()));
+      return true;
+    }
+    if(principal.purpose==='publication')throw issue(403,'This Windows connection only publishes shared library entries.');
     if(principal.purpose==='designer')throw issue(403,'This Windows connection is for Studio AI.');
     if(path.startsWith('/libraries/')&&libraries){
       const answer=await libraries({path:path.slice('/libraries/'.length),method,principal,guard,request,url});

@@ -6,7 +6,9 @@ for(const importer of document.querySelectorAll('[data-storage-upload]'))importe
   if(!file||button.disabled)return;
   button.disabled=true;status.textContent='Opening project…';
   try{
-    const response=await fetch(importer.dataset.storageUpload,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});
+    const {projectUpload}=await import('/hosted/project-import.mjs');
+    const body=await projectUpload(file);
+    const response=await fetch(importer.dataset.storageUpload,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body});
     const result=await response.json();
     if(!response.ok)throw Error(result.error);
     location.assign(result.url);

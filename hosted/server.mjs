@@ -10,12 +10,13 @@ import {pipeline} from 'node:stream/promises';
 import {pathToFileURL} from 'node:url';
 import {openAccounts,Problem} from './accounts.mjs';
 import {publicRuntime,projectServices,permitted,browserAsset,checkSpace} from './runtime.mjs';
-import {signIn,projects,failure,landing,guestProjects,guestBanner,storagePage,adminPage,modelSettingsPage,operatorModelsPage} from './pages.mjs';
+import {signIn,projects,failure,landing,guestProjects,guestBanner,storagePage,adminPage,adminLibrariesPage,modelSettingsPage,operatorModelsPage} from './pages.mjs';
 import {deviceRoutes} from './device-routes.mjs';
 import {firstAdminPath,firstAdminSetup} from './first-admin.mjs';
 import {projectStorage} from './project-storage.mjs';
 import {hostedProviders} from './provider-bridge.mjs';
 import {openBrowserProject,requireReopenable} from './browser-projects.mjs';
+import {openPublishedLibrary} from './published-library.mjs';
 
 const origin=new URL(process.env.STUDIO_ORIGIN||process.env.RENDER_EXTERNAL_URL||'http://127.0.0.1:3000');
 const local=origin.protocol==='http:'&&['127.0.0.1','localhost'].includes(origin.hostname);
@@ -46,6 +47,9 @@ if(process.argv.includes('--invite-first-admin')){
   console.log(accounts.inviteFirstAdmin(login));accounts.close();process.exit(0);
 }
 const {releaseInfo}=await import(pathToFileURL(join(root,'studio/release.mjs')));
+const readerFolder=join(root,'studio','drawing-reader');
+const portableReader=existsSync(join(readerFolder,'portable','manifest.json'))?
+  (await import(pathToFileURL(join(readerFolder,'portable-assets.mjs')))).servePortableReader:null;
 const {guideAssets}=await import(pathToFileURL(join(root,'studio/guide/assets.mjs')));
 const {referenceAsset}=await import(pathToFileURL(join(root,'studio/guide/reference-assets.mjs')));
 const homePath=join(root,'studio','home.html');
@@ -74,13 +78,14 @@ async function atlasAsset(path){
   }
   return Object.hasOwn(publicAtlas,path)?publicAtlas[path]:null;
 }
-function homePage(download,account,cloud,guest){
+function homePage(download,account,cloud,guest,admin){
   if(!sharedHome)return landing(download);
   let html=sharedHome.replace('data-studio-delivery="windows"','data-studio-delivery="hosted"')
     .replace('https://studio.oneregeneration.life/login','/login');
   if(account||guest){
     let controls=account?'<a class="home-primary" href="/projects">Open Project Dashboard</a><a class="home-signin" href="/storage">Storage settings</a>':
       '<a class="home-primary" href="/guest-project">Return to guest project</a><a class="home-signin" href="/login">Sign in</a>';
+    if(admin)controls+='<a class="home-signin" href="/admin/accounts">Administration</a>';
     if(account&&guest)controls+='<a class="home-signin" href="/guest-project">Return to guest project</a>';
     if(account&&!cloud&&!guest)controls+='<form action="/guest" method="post"><button class="home-primary">Open a temporary project</button></form>';
     html=html.replace(/<div class="home-actions">[\s\S]*?<\/div>/,'<div class="home-actions">'+controls+'</div>')
@@ -92,11 +97,17 @@ function homePage(download,account,cloud,guest){
 const {fingerprint,inspectTransfer,makeTransfer,stageProject}=await import(pathToFileURL(join(root,'studio/project-transfer.mjs')));
 const storage=projectStorage({accounts,services,data,checkSpace,inspectTransfer,stageProject,makeTransfer,fingerprint});
 const savedService=join(root,'studio','assembly-atlas','saved-service.mjs');
-let assemblyDb,assemblyLibrary,assemblyLimit,assemblyUpload=false;
+let assemblyDb,assemblyLibrary,assemblyLimit,assemblyUpload=false,publishedLibrary;
 if(existsSync(savedService)){
   const {openAssemblyLibrary,assemblyBodyLimit}=await import(pathToFileURL(savedService));
   assemblyLimit=assemblyBodyLimit;
   if(!Number.isSafeInteger(assemblyLimit)||assemblyLimit<=0||assemblyLimit>36*1024*1024)throw Error('Invalid Assembly Library request limit.');
+  if(standaloneCatalogue){
+    const geometryModule=join(root,'studio','assembly-atlas','public-geometry.mjs');
+    const projectPublicGeometry=existsSync(geometryModule)?(await import(pathToFileURL(geometryModule))).projectPublicGeometry:null;
+    publishedLibrary=openPublishedLibrary({data,serveComponentCatalogue:standaloneCatalogue,openAssemblyLibrary,assemblyLimit,readBody,checkSpace,projectPublicGeometry});
+    await publishedLibrary.initialize(origin);
+  }
   assemblyDb=new DatabaseSync(join(data,'assemblies.sqlite'));
   assemblyDb.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
   assemblyLibrary=openAssemblyLibrary(assemblyDb);
@@ -145,7 +156,7 @@ if(standaloneCatalogue&&assemblyLibrary&&existsSync(libraryJournalFile)){
   });
 }
 const commit=process.env.RENDER_GIT_COMMIT;
-const health=JSON.stringify({status:'ok',gateway:'2026-12-10.ai.4',studioRelease:releaseInfo.studioRelease,
+const health=JSON.stringify({status:'ok',gateway:'2026-12-10.workspace-web.3',studioRelease:releaseInfo.studioRelease,
   ...(/^[a-f0-9]{7,64}$/i.test(commit||'')?{gitCommit:commit}:{})});
 let trafficGate;
 if(process.env.STUDIO_TRAFFIC_MODULE){
@@ -156,10 +167,19 @@ if(process.env.STUDIO_TRAFFIC_MODULE){
 }
 const zip=process.env.STUDIO_WINDOWS_ZIP;
 const releaseLink=process.env.STUDIO_DOWNLOAD_URL ? new URL(process.env.STUDIO_DOWNLOAD_URL) : null;
+let issuedRelease;
+if(releaseLink){
+  const metadata=JSON.parse(readFileSync(process.env.STUDIO_RELEASE_RECORD,'utf8'));
+  const edition=releaseInfo.studioRelease,expected='/1regen/design-build-studio/releases/download/'+edition+'/Design-and-Build-Studio-'+edition+'-Windows-x64.zip';
+  if(metadata.edition!==edition||metadata.download!==releaseLink.href||releaseLink.pathname!==expected||
+      !Number.isSafeInteger(metadata.bytes)||metadata.bytes<1||!(/^[a-f0-9]{64}$/.test(metadata.sha256)))
+    throw Error('The running Studio and Windows download release do not match.');
+  issuedRelease={edition,download:metadata.download,bytes:metadata.bytes,sha256:metadata.sha256};
+}
 if(releaseLink&&(releaseLink.protocol!=='https:'||releaseLink.hostname!=='github.com'||releaseLink.port||releaseLink.username||releaseLink.password||releaseLink.search||releaseLink.hash||!/^\/[\w.-]+\/[\w.-]+\/releases\/download\/[\w.-]+\/[\w.-]+\.zip$/i.test(releaseLink.pathname)))throw Error('Choose the HTTPS URL of the pinned GitHub Release ZIP.');
 if(zip&&(!isAbsolute(zip)||!zip.toLowerCase().endsWith('.zip')||!statSync(zip).isFile()))throw Error('STUDIO_WINDOWS_ZIP must be an absolute path to the approved ZIP.');
-const publicFiles=new Map(['home.css','workspace.css','workspace.js','browser-local.js','first-admin.js'].map(name=>['/hosted/'+name,{type:name.endsWith('css')?'text/css':'text/javascript',bytes:readFileSync(new URL(name,import.meta.url))}]));
-for(const name of ['studio-shell.js','studio-shell.css']){
+const publicFiles=new Map(['home.css','workspace.css','workspace.js','browser-local.js','first-admin.js','project-import.mjs'].map(name=>['/hosted/'+name,{type:name.endsWith('css')?'text/css':'text/javascript',bytes:readFileSync(new URL(name,import.meta.url))}]));
+for(const name of ['studio-shell.js','studio-shell.css','projects-dashboard.mjs','projects-dashboard.css']){
   const path=join(root,'studio','guide',name);
   if(existsSync(path))publicFiles.set('/guide/'+name,{type:name.endsWith('.css')?'text/css':'text/javascript',bytes:readFileSync(path)});
 }
@@ -261,14 +281,26 @@ const deviceDesigner=providers&&{
   status:owner=>providers.settings(owner,{route:'managed',action:'status'}),
   turn:(owner,payload,guard)=>providers.readForAccount(owner,'managed',payload,()=>{guard();return true;})
 };
-const handleDevice=deviceRoutes({devices:accounts.devices,libraries:deviceLibrary,designer:deviceDesigner,readBody,uploadLimit:cap,storage:{...storage,
+const devicePublication=publishedLibrary&&(({request,url,operation,principal,guard})=>{
+  const canPublish=()=>{guard();return accounts.access(principal.owner).admin;};
+  return publishedLibrary.handle(request,new URL('/api/published-library/'+operation,url),canPublish);
+});
+const handleDevice=deviceRoutes({devices:accounts.devices,libraries:deviceLibrary,designer:deviceDesigner,publication:devicePublication,readBody,uploadLimit:cap,storage:{...storage,
   create:(owner,...args)=>saving(owner,()=>storage.create(owner,...args)),
   update:(owner,...args)=>saving(owner,()=>storage.update(owner,...args))
 }});
 const server=createServer(async(req,res)=>{
   let writer,browserAccount,releaseAssemblyUpload=false;
-  const reply=(status,type,body,headers={})=>{res.writeHead(status,{'Content-Type':type,...headers});if(type.startsWith('text/html')&&typeof body==='string'&&!body.includes('data-signed-out'))body=body.replace('</head>','<script src="/hosted/browser-session.js"'+(browserAccount?' data-account="'+browserAccount+'"':'')+'></script></head>');
-    res.end(req.method==='HEAD'?undefined:body);};
+  const reply=(status,type,body,headers={})=>{
+    if(type.startsWith('text/html')&&typeof body==='string'){
+      if(body.includes('/guide/studio-shell.js')&&res.getHeader('Content-Security-Policy')===publicPolicy)
+        res.setHeader('Content-Security-Policy',publicPolicy+"; frame-src 'self'");
+      if(!body.includes('data-signed-out'))
+        body=body.replace('</head>','<script src="/hosted/browser-session.js"'+(browserAccount?' data-account="'+browserAccount+'"':'')+'></script></head>');
+    }
+    res.writeHead(status,{'Content-Type':type,...headers});
+    res.end(req.method==='HEAD'?undefined:body);
+  };
   const hostedPage=(status,body)=>reply(status,'text/html; charset=utf-8',publicFiles.has('/guide/studio-shell.js')&&publicFiles.has('/guide/studio-shell.css')?
     body.replace('</head>','<link rel="stylesheet" href="/guide/studio-shell.css"><script type="module" src="/guide/studio-shell.js"></script></head>'):body);
   const redirect=(url,headers={})=>reply(303,'text/plain','',{Location:url,...headers});
@@ -279,6 +311,8 @@ const server=createServer(async(req,res)=>{
     const u=new URL(req.url,authority),method=req.method,reading=method==='GET'||method==='HEAD';
     if(u.origin!==authority.origin)throw new Problem(421,'Use a configured Studio address.');
     if(u.pathname==='/healthz'&&reading)return reply(200,'application/json',health);
+    if(u.pathname==='/api/release'&&reading&&issuedRelease)
+      return reply(200,'application/json',JSON.stringify(issuedRelease));
     if(u.pathname==='/hosted/browser-session.js'&&reading)
       return reply(200,'text/javascript; charset=utf-8',readFileSync(new URL('./browser-session.js',import.meta.url)));
     const deviceRequest=u.pathname.startsWith('/api/device-sync/');
@@ -286,6 +320,7 @@ const server=createServer(async(req,res)=>{
     const secure=authority.protocol==='https:',cookies=secure?'__Host-studio':'studio_local',guestCookie=cookies+'-guest';
     const cookie=(value,age,name=cookies)=>name+'='+value+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+age+(secure?'; Secure':'');
     if(trafficGate&&await trafficGate(req,res))return;
+    if(portableReader&&portableReader(req,res,u.pathname,bytes=>trafficGate?.reserveReader?.(req,bytes)!==false))return;
     if(deviceRequest){await handleDevice({request:req,url:u,reply});return;}
     if(u.pathname==='/api/admin/ai-bootstrap'){
       if(method!=='POST'||!operatorSetup||!providers||
@@ -337,8 +372,19 @@ const server=createServer(async(req,res)=>{
       return await adminSetup.handle({req,u,authority,reading,account,readCookie,readBody,form,reply,redirect,hostedPage,
         actor:()=>accounts.user(session)});
     }
-    if(u.pathname==='/'&&reading&&!account&&!info)return sharedHome?reply(200,'text/html; charset=utf-8',homePage(download,false,false,false)):hostedPage(200,landing(download));
-    if(u.pathname==='/home'&&reading)return sharedHome?reply(200,'text/html; charset=utf-8',homePage(download,account,roles.cloud,Boolean(info))):hostedPage(200,landing(download));
+    if(u.pathname.startsWith('/api/published-library/')&&publishedLibrary){
+      const canPublish=()=>Boolean(account&&accounts.user(session)===account&&accounts.access(account).admin);
+      const answer=await publishedLibrary.handle(req,u,canPublish);
+      if(answer){
+        const headers=Object.fromEntries(answer.headers);
+        const type=headers['content-type']||'application/json';
+        delete headers['content-type'];
+        if(method==='HEAD')return reply(answer.status,type,'',headers);
+        return reply(answer.status,type,Buffer.from(await answer.arrayBuffer()),headers);
+      }
+    }
+    if(reading&&(u.pathname==='/'||u.pathname==='/home'))
+      return sharedHome?reply(200,'text/html; charset=utf-8',homePage(download,account,roles.cloud,Boolean(info),roles.admin)):hostedPage(200,landing(download));
     if(u.pathname==='/start'&&reading&&startPage){
       if(account&&roles.cloud||info&&accounts.guidedGuest(guest))return reply(200,'text/html; charset=utf-8',startPage);
       const choice=info?'<p>You already have a temporary project. Keep or return to it before starting another.</p><a href="/guest-project">Return to guest project</a>':
@@ -347,15 +393,17 @@ const server=createServer(async(req,res)=>{
         .replace('<h1>Studio</h1><p role="alert"></p>','<h1>Start with a brief</h1>'+choice));
     }
     if(u.pathname==='/guest'&&method==='POST'){
-      const {model,next}=await form(),guided=next==='start'&&Boolean(startPage);
+      const {model,next}=await form(),guided=next==='start'&&Boolean(startPage),dashboard=next==='projects';
       if(account&&roles.cloud)return redirect(guided?'/start':'/projects');
-      if(info)return redirect(guided?'/start':'/p/'+accounts.list(guest)[0].id+'/design/?mode=edit');
+      if(info)return redirect(guided?'/start':dashboard?'/projects':'/p/'+accounts.list(guest)[0].id+'/design/?mode=edit');
       checkSpace(data,'new',true);
       const opened=accounts.beginGuest(req.socket.remoteAddress||'',guided?'custom':model||'shed',guided);
-      return redirect(guided?'/start':'/p/'+opened.id+'/design/?mode=edit',{'Set-Cookie':cookie(opened.session,604800,guestCookie)});
+      return redirect(guided?'/start':dashboard?'/projects':'/p/'+opened.id+'/design/?mode=edit',{'Set-Cookie':cookie(opened.session,604800,guestCookie)});
     }
     const browserScope=account&&accounts.draftScope(session);
-    const browserLease=id=>account&&accounts.browserProject(account,browserScope,id);
+    const browserActor=account||(info&&guest),browserSession=account?session:guestSession;
+    const projectScope=browserActor&&accounts.draftScope(browserSession);
+    const browserLease=id=>browserActor&&accounts.browserProject(browserActor,projectScope,id);
     if(['/login','/register'].includes(u.pathname)){
       const register=u.pathname==='/register';
       const setup=u.searchParams.get('setup')==='administrator';
@@ -413,8 +461,10 @@ const server=createServer(async(req,res)=>{
       const operator=accounts.aiAccess(account).operator;
       return storagePage(roles,Boolean(info),{available:providers?.offering(account,'openai'),operator},{
         list:roles.cloud?accounts.devices.list(account):[],
+        publicationList:roles.admin?accounts.devices.list(account,'publication'):[],
         designerList:operator?accounts.devices.list(account,'designer'):[],
-        pairing:purpose==='cloud'?pairing:undefined,designerPairing:purpose==='designer'?pairing:undefined
+        pairing:purpose==='cloud'?pairing:undefined,designerPairing:purpose==='designer'?pairing:undefined,
+        publicationPairing:purpose==='publication'?pairing:undefined
       });
     }
     if(u.pathname==='/storage'&&reading)
@@ -449,15 +499,16 @@ const server=createServer(async(req,res)=>{
       if(!account)throw new Problem(403,'Sign in to manage Windows devices.');
       const {action,id}=await form();
       if(accounts.user(session)!==account)throw new Problem(403,'Sign in again to manage devices.');
-      const purpose=action==='issue-designer'||action==='revoke-designer'?'designer':'cloud';
-      const allowed=purpose==='designer'?accounts.aiAccess(account).operator:accounts.access(account).cloud;
-      if(!allowed)throw new Problem(403,purpose==='designer'?'Studio AI access is required to connect this device.':'Cloud storage is required to connect this device.');
-      if(action==='issue'||action==='issue-designer'){
+      const purpose=/^(?:issue|revoke)-(designer|publication)$/.exec(action||'')?.[1]||'cloud';
+      const access=accounts.access(account);
+      const allowed=purpose==='designer'?accounts.aiAccess(account).operator:purpose==='publication'?access.admin:access.cloud;
+      if(!allowed)throw new Problem(403,'Your account does not have access to this Windows connection.');
+      if(['issue','issue-designer','issue-publication'].includes(action)){
         const pairing=accounts.devices.issue(account,purpose);
         if(!pairing)throw new Problem(403,'Windows device access changed.');
         return hostedPage(200,accountStorage(pairing,purpose));
       }
-      if(!['revoke','revoke-designer'].includes(action)||!accounts.devices.revoke(account,id,purpose))throw new Problem(404,'Device unavailable.');
+      if(!['revoke','revoke-designer','revoke-publication'].includes(action)||!accounts.devices.revoke(account,id,purpose))throw new Problem(404,'Device unavailable.');
       return redirect('/storage');
     }
     if(u.pathname==='/storage/admin-activation'&&method==='POST'){
@@ -475,12 +526,17 @@ const server=createServer(async(req,res)=>{
       await form();accounts.claim(session,guestSession);
       return redirect('/projects',{'Set-Cookie':cookie('',0,guestCookie)});
     }
+    if(reading&&(u.pathname==='/admin'||u.pathname==='/admin/libraries')){
+      if(!roles.admin)throw new Problem(403,'Administrator access required.');
+      if(u.pathname==='/admin')return redirect('/admin/accounts');
+      return hostedPage(200,adminLibrariesPage());
+    }
     if(u.pathname==='/admin/accounts'){
       if(!roles.admin)throw new Problem(403,'Administrator access required.');
-      if(reading)return reply(200,'text/html; charset=utf-8',adminPage(accounts.adminAccounts(account)));
+      if(reading)return hostedPage(200,adminPage(accounts.adminAccounts(account)));
       if(method==='POST'){
         const {action,target,email,cloud,confirmation}=await form(),actor=accounts.user(session);
-        if(action==='invite')return reply(200,'text/html; charset=utf-8',adminPage(accounts.adminAccounts(actor),accounts.adminInvite(actor)));
+        if(action==='invite')return hostedPage(200,adminPage(accounts.adminAccounts(actor),accounts.adminInvite(actor)));
         if(action==='add')return hostedPage(200,adminPage(accounts.adminAccounts(actor),accounts.addAccount(actor,email,cloud==='yes')));
         const aiAction=/^(operator)-(on|off)$/.exec(action||'');
         if(aiAction)accounts.changeAiAccess(actor,target,aiAction[1],aiAction[2]==='on');
@@ -497,19 +553,25 @@ const server=createServer(async(req,res)=>{
       return redirect(setup?'/login?signed-out=1&setup=administrator':'/login?signed-out=1',
         {'Set-Cookie':cookie('',0),'Clear-Site-Data':'"cache"'});
     }
-    if(info&&(u.pathname==='/guest-project'||(!account&&['/','/projects'].includes(u.pathname)))&&reading)return hostedPage(200,guestProjects(accounts.list(guest)[0],info.until));
+    if(info&&(u.pathname==='/guest-project'||(!account&&u.pathname==='/projects'))&&reading){
+      const row=accounts.list(guest)[0];
+      return hostedPage(200,account?guestProjects(row,info.until):
+        browserLocalDashboard(projects([],download,{cloud:false,guest:true},row),'guest-browser'));
+    }
     if(!account&&!info){
-      if(reading&&['/','/projects'].includes(u.pathname))return redirect('/login');
+      if(reading&&u.pathname==='/projects')return hostedPage(200,failure('').replace('<h1>Studio</h1><p role="alert"></p>',
+        '<h1>Project Dashboard</h1><p>Open your guest projects saved in this browser or sign in to see your account projects.</p>'+
+        '<form method="post" action="/guest"><input type="hidden" name="next" value="projects"><input type="hidden" name="model" value="custom"><button>Open guest Dashboard</button></form><p><a href="/login">Sign in to Studio</a></p>'));
       throw new Problem(401,guestSession?'Your guest session has ended. Open Studio to start again, or sign in to reopen a project you kept.':'Use the original guest browser or sign in to open this project.');
     }
     if(u.pathname==='/api/browser-projects/open'&&method==='POST'){
-      if(!account)throw new Problem(401,'Sign in to open a browser project.');
-      return await saving(account,async()=>{
-        const opened=await openBrowserProject({req,account,session,accounts,data,readBody,checkSpace,inspectTransfer,stageProject,sweep});
+      if(!browserActor)throw new Problem(401,'Open the guest Dashboard or sign in.');
+      return await saving(browserActor,async()=>{
+        const opened=await openBrowserProject({req,account:browserActor,session:browserSession,accounts,data,readBody,checkSpace,inspectTransfer,stageProject,sweep});
         return reply(201,'application/json',JSON.stringify(opened));
       });
     }
-    if(reading&&['/','/projects'].includes(u.pathname)){
+    if(reading&&u.pathname==='/projects'){
       let html=projects(roles.cloud?accounts.list(account):[],download,roles);
       if(info)html=html.replace('</main>','<p><a href="/guest-project">Return to separate guest project</a></p></main>');
       if(account)html=browserLocalDashboard(html,account);
@@ -644,12 +706,12 @@ const server=createServer(async(req,res)=>{
     const project=scoped&&((account&&accounts.owned(account,scoped[1]))||(info&&accounts.owned(guest,scoped[1]))||browserLease(scoped[1]));if(!project)throw new Problem(404,'Project or page unavailable.');
     project.guest=Boolean(project.browserTemporary||info&&project.owner===guest);
     const stillOwned=()=> project.browserTemporary ?
-      accounts.user(session)===account&&browserLease(project.id) :
+      accounts.user(browserSession)===browserActor&&browserLease(project.id) :
       accounts.user(project.guest?guestSession:session)===project.owner&&accounts.owned(project.owner,project.id);
     const path=scoped[2];
     if(path==='/api/browser-projects/close'&&method==='POST'&&project.browserTemporary){
       if(writing.has(project.owner))throw new Problem(409,'Wait until the current save finishes.');
-      accounts.endBrowserProjects(account,browserScope,project.id);await sweep();
+      accounts.endBrowserProjects(browserActor,projectScope,project.id);await sweep();
       return reply(204,'text/plain','');
     }
     if(path==='/projects'&&reading)return redirect('/projects');
@@ -697,7 +759,7 @@ const server=createServer(async(req,res)=>{
       return reply(200,'application/octet-stream',bytes,{'Content-Disposition':'attachment; filename="Studio-project.studio"'});
     }
     if(path==='/api/copy-sources'&&reading)return reply(200,'application/json','[]');
-    if(path==='/api/dialogue/reader'&&reading)return reply(200,'application/json','{"fast":false,"handwriting":false,"visual":false,"precedent":false}');
+    if(path==='/api/dialogue/reader'&&reading&&!portableReader)return reply(200,'application/json','{"fast":false,"handwriting":false,"visual":false,"precedent":false}');
     if(path==='/api/dialogue/connection'&&method==='POST'&&providers){
       if(!account)throw new Problem(401,'Sign in to use a connected Designer reader.');
       if(!req.headers['content-type']?.startsWith('application/json'))throw new Problem(415,'Use the connection form.');
@@ -754,12 +816,12 @@ const server=createServer(async(req,res)=>{
       }
       if(method==='HEAD'||!answer.body)return reply(answer.status,type,'');
       if(!isApi&&/(javascript|text\/html|text\/css)/i.test(type)){
-        const scope=accounts.draftScope(project.guest&&!project.browserTemporary?guestSession:session);
+        const scope=accounts.draftScope(project.browserTemporary?browserSession:project.guest?guestSession:session);
         let bytes=browserAsset(path,type,Buffer.from(await answer.arrayBuffer()),project.id,scope,{
           personal:Boolean(providers?.offering(account,'openai')),operator:Boolean(providers?.offering(account,'managed'))
         });
         if(project.browserTemporary&&/text\/html/i.test(type)){
-          bytes=browserLocalEditor(bytes.toString(),account,project.id);
+          bytes=browserLocalEditor(bytes.toString(),account||'guest-browser',project.id);
         }
         if(project.guest&&!project.browserTemporary&&['/','/index.html','/design/','/design/index.html'].includes(path)){
           bytes=bytes.toString().replace(/<body\b[^>]*>/i,tag=>tag+guestBanner(info.until));
@@ -787,7 +849,7 @@ function close(){
   clearInterval(sweepTimer);
   const deadline=setTimeout(()=>server.closeAllConnections(),10000);
   deadline.unref();
-  server.close(()=>{clearTimeout(deadline);services.close();providers?.close();accounts.close();assemblyDb?.close();libraryJournalDb?.close();temporaryLibraryDb?.close();process.exit(0);});
+  server.close(()=>{clearTimeout(deadline);services.close();providers?.close();accounts.close();assemblyDb?.close();publishedLibrary?.close();libraryJournalDb?.close();temporaryLibraryDb?.close();process.exit(0);});
   server.closeIdleConnections();
 }
 process.once('SIGTERM',close);process.once('SIGINT',close);process.on('message',m=>{if(m==='shutdown')close();});

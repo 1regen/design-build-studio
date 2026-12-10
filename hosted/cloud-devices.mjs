@@ -34,11 +34,12 @@ function deviceQueries(db,namespace){
   };
 }
 
-// Separate tables keep AI-only credentials outside the cloud namespace on rollback.
-export function openCloudDevices({db,transaction,canUseCloud,canUseDesigner=()=>false,now=Date.now}){
+// Separate tables keep restricted credentials outside the cloud namespace on rollback.
+export function openCloudDevices({db,transaction,canUseCloud,canUseDesigner=()=>false,canPublish=()=>false,now=Date.now}){
   const stores=new Map([
     ['cloud',{...deviceQueries(db,'cloud'),allowed:canUseCloud}],
-    ['designer',{...deviceQueries(db,'designer'),allowed:canUseDesigner}]
+    ['designer',{...deviceQueries(db,'designer'),allowed:canUseDesigner}],
+    ['publication',{...deviceQueries(db,'publication'),allowed:canPublish}]
   ]);
   return {
     issue(owner,purpose='cloud'){

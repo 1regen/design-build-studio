@@ -19,8 +19,16 @@ export function signIn(register=false,error='',guest=false,separate=false,setup=
   }
   return page(register?'Create your account':'Sign in','<h1>'+(register?'Create your account':'Sign in')+'</h1>'+(error?'<p role="alert">'+esc(error)+'</p>':'')+'<form method="post" action="'+(register?'/register':'/login')+'"><label>Email<input name="email" type="email" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="'+(register?'new-password':'current-password')+'" '+(register?'minlength="12" ':'')+'required></label>'+(register?'<label>Cloud storage invitation (optional)<input name="invite" autocomplete="off"></label>':'')+'<button>'+(register?'Create account':'Sign in')+'</button></form><p><a href="'+(register?'/login':'/register')+'">'+(register?'Sign in to an existing account':'Create an account')+'</a></p>','home');
 }
-export function projects(rows,hasDownload,roles={cloud:true}){
-  return page('Your Projects','<div class="top"><h1>Your Projects</h1><form method="post" action="/logout"><button class="secondary">Sign out</button></form></div><nav><a href="/storage">Storage settings</a><a href="/storage/models">AI connections</a></nav>'+(roles.cloud?'<form class="create" method="post" action="/projects"><label>Project name<input name="name" maxlength="100" required></label><label>Start with<select name="model"><option value="custom">Blank project</option><option value="shed">Shed example and estimate</option></select></label><button>Create project</button></form><form data-storage-upload="/api/storage/import"><label>Open local Studio file<input name="project" type="file" accept=".studio" required></label><button>Import as cloud copy</button><p role="status"></p></form><script src="/hosted/workspace.js" defer></script>':'<p>Cloud storage is off for this account.</p><form action="/guest" method="post"><button>Open a temporary project</button></form>')+rows.map(p=>'<article><h2>'+esc(p.name)+'</h2><nav><a class="action" href="/p/'+p.id+'/design/?mode=edit">Open design</a><a href="/p/'+p.id+'/">Budget</a><a href="/p/'+p.id+'/design/">Viewer</a><a href="/p/'+p.id+'/api/storage/export">Download editable file</a></nav><details><summary>Continue from Windows</summary><p>Open this cloud project’s editable file in Windows before making local edits.</p><form data-storage-upload="/p/'+p.id+'/api/storage/update"><label>Updated Windows file<input name="project" type="file" accept=".studio" required></label><button>Update cloud project</button><p role="status"></p></form></details></article>').join('')+(hasDownload?'<p><a href="/download/windows">Download Studio for Windows</a></p>':''));
+export function projects(rows,hasDownload,roles={cloud:true},guestRow=null){
+  const panel=(id,title,body)=>'<dialog id="'+id+'" data-desk-panel aria-labelledby="'+id+'-heading"><header><h2 id="'+id+'-heading">'+title+'</h2><button type="button" data-close>Close</button></header>'+body+'</dialog>';
+  const create=panel('project-new','New project','<form id="desk-create"><label>Project name<input name="name" maxlength="100" required></label><label>Start with<select name="model"><option value="custom">Blank project</option><option value="shed">Shed example and estimate</option></select></label><button type="submit">Create project</button><p role="status"></p></form>');
+  const importer=panel('project-import','Open project file','<form id="desk-import"><label>Studio project file<input type="file" name="project" accept=".studio" required></label><button type="submit">Open project file</button><p role="status"></p></form>');
+  const account=panel('project-settings','Workspace settings','<nav>'+(roles.guest?'<a href="/login">Sign in to Studio</a>':'<a href="/storage">Storage settings</a> <a href="/storage/models">AI connections</a>')+(roles.admin?' <a href="/admin/accounts">Administration</a>':'')+(hasDownload?' <a href="/download/windows">Download Windows Studio</a>':'')+'</nav>'+(roles.guest?'':'<form action="/logout" method="post"><button type="submit">Sign out</button></form>'));
+  const desk='<div data-project-desk data-cloud-enabled="'+Boolean(roles.cloud)+'" data-admin="'+Boolean(roles.admin)+'" data-guest="'+Boolean(roles.guest)+'" data-cloud-rows="'+esc(JSON.stringify(rows.map(({id,name})=>({id,name}))))+
+    '" data-guest-row="'+esc(JSON.stringify(guestRow?{id:guestRow.id,name:guestRow.name}:null))+'"></div>';
+  return page('Projects',desk+create+importer+account+'<p data-browser-local-status role="status"></p>')
+    .replace('<main><header><span>Design &amp; Build Studio</span></header>','<main class="projects-desk">')
+    .replace('</head>','<link rel="stylesheet" href="/guide/projects-dashboard.css"></head>');
 }
 export function storagePage(roles,hasGuest,ai={},devices={}){
   return page('Storage settings','<h1>Storage settings</h1><p>'+(roles.cloud?'Cloud storage is enabled.':'Cloud storage is off. You can use a temporary guest project.')+'</p>'+
@@ -34,11 +42,24 @@ export function storagePage(roles,hasGuest,ai={},devices={}){
       '<form method="post" action="/storage/device"><button name="action" value="issue-designer">Get a Windows AI connection code</button></form>'+
       (devices.designerPairing?'<p>One-time AI code, valid for ten minutes <code>'+esc(devices.designerPairing.code)+'</code></p>':'')+
       (devices.designerList||[]).map(device=>'<form method="post" action="/storage/device"><input type="hidden" name="id" value="'+esc(device.id)+'"><span>'+esc(device.label)+'</span> <button name="action" value="revoke-designer">Disconnect AI device</button></form>').join('')+'</section>':'')+
+    (roles.admin?'<section id="windows-publishing"><h2>Publish from Windows</h2><p>Use a one-time code to authorize publishing shared library entries from this Windows Studio.</p>'+
+      '<form method="post" action="/storage/device"><button name="action" value="issue-publication">Get a Windows publishing code</button></form>'+
+      (devices.publicationPairing?'<p>One-time publishing code, valid for ten minutes <code>'+esc(devices.publicationPairing.code)+'</code></p>':'')+
+      (devices.publicationList||[]).map(device=>'<form method="post" action="/storage/device"><input type="hidden" name="id" value="'+esc(device.id)+'"><span>'+esc(device.label)+'</span> <button name="action" value="revoke-publication">Disconnect publishing device</button></form>').join('')+'</section>':'')+
     (ai.available?'<section><h2>Designer connections</h2><p>Connect your own provider, or check whether Studio AI is available for your account.</p><a href="/storage/models">AI connections</a></section>':'')+
     (roles.admin?'':'<details><summary>First administrator invitation</summary><form method="post" action="/storage/admin-activation"><label>Administrator activation code<input name="invite" type="password" autocomplete="off" required></label><button>Activate administrator invitation</button></form></details>')+'<nav><a href="/projects">Your Projects</a>'+(roles.admin?'<a href="/admin/accounts">Manage accounts</a>':'')+'</nav>');
 }
+function administrationNav(active){
+  const tabs=[['accounts','Accounts','/admin/accounts'],['ai','Studio AI','/admin/ai'],['libraries','Published libraries','/admin/libraries']];
+  return '<nav aria-label="Administration">'+tabs.map(([id,label,href])=>'<a href="'+href+'"'+(active===id?' aria-current="page"':'')+'>'+label+'</a>').join('')+'</nav>';
+}
+export function adminLibrariesPage(){
+  return page('Published libraries','<h1>Published libraries</h1>'+administrationNav('libraries')+
+    '<p>Published entries and illustrations appear in the shared Studio libraries. Review the material before publishing.</p>'+
+    '<nav><a href="/components/?publish=1">Publish components</a><a href="/assemblies/atlas/?publish=1">Publish assemblies</a><a href="/storage#windows-publishing">Publish from Windows</a></nav>');
+}
 export function adminPage(rows,code){
-  return page('Manage accounts','<h1>Manage accounts</h1><p><a href="/admin/ai">Configure Studio AI</a></p>'+(code?'<p>One-time code, valid for seven days <code>'+esc(code)+'</code></p>':'')+
+  return page('Manage accounts','<h1>Manage accounts</h1>'+administrationNav('accounts')+(code?'<p>One-time code, valid for seven days <code>'+esc(code)+'</code></p>':'')+
     '<form method="post" action="/admin/accounts"><button name="action" value="invite">Create cloud storage invitation</button></form><form method="post" action="/admin/accounts"><label>Email for new account<input type="email" name="email" required></label><label><input type="checkbox" name="cloud" value="yes">Enable cloud storage</label><button name="action" value="add">Add account</button></form>'+
     rows.map(row=>'<article><h2>'+esc(row.login)+'</h2><p>'+(row.cloud?'Cloud storage enabled':'Cloud storage off')+(row.admin?' · Administrator':'')+(row.pending?' · Pending activation':'')+(row.disabled?' · Disabled':'')+
       '</p><form method="post" action="/admin/accounts"><input name="target" type="hidden" value="'+esc(row.id)+'"><button name="action" value="'+(row.cloud?'revoke">Revoke cloud storage':'grant">Grant cloud storage')+
@@ -98,7 +119,7 @@ function firstAdminSignIn(register,error){
 
 export function operatorModelsPage(config,status,error=''){
   const label=config.route==='anthropic'?'Claude':'OpenAI';
-  return page('Studio AI provider','<h1>Studio AI provider</h1>'+
+  return page('Studio AI provider','<h1>Studio AI provider</h1>'+administrationNav('ai')+
     '<p>Approved Studio accounts use this connection. Connecting it sends one short test message without project data. The Studio provider account pays for requests.</p>'+
     (config.enabled?'<p>Connected via '+esc(label)+' ('+esc(config.model)+').</p>':'<p>Connect a provider to bring Studio AI online for approved accounts.</p>')+
     (status?'<p role="status">'+esc(status)+'</p>':'')+(error?'<p role="alert">'+esc(error)+'</p>':'')+

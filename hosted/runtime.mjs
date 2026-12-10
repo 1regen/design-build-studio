@@ -32,6 +32,7 @@ export function projectServices(root,data,registerProvider) {
     const env={NODE_ENV:'production',SHED_BUDGET_PORT:'0',STUDIO_PROJECT_DIR:folder,
       STUDIO_PROJECT_ID:project.source||(project.model==='shed'?'shed':project.id), STUDIO_PROJECT_NAME:project.name,
       STUDIO_COMPONENT_CATALOGUE_DIR:project.browserTemporary?folder:join(data,'account-libraries',project.owner),
+      STUDIO_PUBLISHED_CATALOGUE_FILE:join(data,'published-library','components.json'),
       STUDIO_WORKSPACE_ID:project.id,STUDIO_WORKSPACE_NAME:project.name,STUDIO_HUB_PORT:'1'};
     if(process.env.SystemRoot)env.SystemRoot=process.env.SystemRoot;
     const provider=registerProvider?.(project.id);
@@ -90,7 +91,7 @@ const methods=new Map(Object.entries({
   '/api/design':'GET','/api/design-edit':'GET POST','/api/design-budget':'GET POST','/api/design-library':'GET POST',
   '/api/foundation':'GET PUT','/api/foundation-measurements':'GET','/api/dialogue':'GET','/api/dialogue/turn':'POST',
   '/api/dialogue/dome-study':'GET POST','/api/dialogue/drawing-links':'GET POST','/api/dialogue/sketches':'GET POST',
-  '/api/dialogue/evidence':'POST','/api/dialogue/library-receipt':'POST','/api/dialogue/sources':'POST','/api/dialogue/source':'GET','/api/dialogue/design-import':'POST',
+  '/api/dialogue/reader':'GET POST','/api/dialogue/evidence':'POST','/api/dialogue/library-receipt':'POST','/api/dialogue/sources':'POST','/api/dialogue/source':'GET','/api/dialogue/design-import':'POST',
 }));
 export function permitted(path,method) {
   if(path.startsWith('/api/'))return methods.get(path)?.split(' ').includes(method)===true;

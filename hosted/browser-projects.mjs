@@ -3,10 +3,10 @@ import {join} from 'node:path';
 import {gunzipSync} from 'node:zlib';
 import {Problem} from './accounts.mjs';
 
-export const browserUploadLimit=4*1024*1024;
-const inflatedLimit=16*1024*1024;
+export const browserUploadLimit=12*1024*1024;
+const inflatedLimit=32*1024*1024;
 export async function openBrowserProject({req,account,session,accounts,data,readBody,checkSpace,inspectTransfer,stageProject,sweep}){
-  if(!account||accounts.guestInfo(account))throw new Problem(401,'Sign in to open a browser project.');
+  if(!account||accounts.user(session)!==account)throw new Problem(401,'Open the guest Dashboard or sign in to open a browser project.');
   const scope=accounts.draftScope(session);
   const type=(req.headers['content-type']||'').split(';')[0];
   let name,model,source,file,length=0;
@@ -23,7 +23,7 @@ export async function openBrowserProject({req,account,session,accounts,data,read
       archive=inspectTransfer(bytes);
     }catch{throw new Problem(400,'Choose an editable Studio project within the browser storage limits.');}
     if(archive.kind!=='project'||archive.projects.length!==1||archive.library||archive.savedFolder||archive.projects[0].savedFolder)
-      throw new Problem(400,'Choose one editable project without its offline library.');
+      throw new Problem(400,'Choose a single editable project from the Project Dashboard.');
     ({name,file}=archive.projects[0]);model=file.project.model;source=file.project.id;
   }else throw new Problem(415,'Use the browser project form or choose an editable Studio file.');
   if(typeof name!=='string'||!name.trim()||name.trim().length>100||!['shed','custom'].includes(model))

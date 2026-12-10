@@ -8,17 +8,22 @@ if (root) install(root).catch(error => {
 async function install(root) {
   const account = root.dataset.browserAccount;
   if (!account) throw Error('Sign in again to open this browser’s projects.');
-  const db = await new Promise((resolve, reject) => {
+  const database = new Promise((resolve, reject) => {
     const request = indexedDB.open('studio-local-projects-' + account, 1);
     request.onupgradeneeded = () => {
       request.result.createObjectStore('projects', {keyPath:'id'});
       request.result.createObjectStore('sessions', {keyPath:'id'});
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db=request.result;
+      db.onversionchange=()=>db.close();
+      resolve(db);
+    };
     request.onerror = () => reject(Error('This browser could not open local storage.'));
   });
-  db.onversionchange = () => db.close();
-  function read(store, key) {
+  database.catch(()=>{});
+  async function read(store, key) {
+    const db = await database;
     return new Promise((resolve, reject) => {
       const tx = db.transaction(store);
       const table = tx.objectStore(store);
@@ -27,7 +32,8 @@ async function install(root) {
       request.onerror = () => reject(request.error);
     });
   }
-  function change(stores, work) {
+  async function change(stores, work) {
+    const db = await database;
     return new Promise((resolve, reject) => {
       const tx = db.transaction(stores, 'readwrite');
       let failure;
@@ -62,48 +68,101 @@ async function install(root) {
   }
   const project = root.dataset.browserProject;
   if (!project) {
-    const list = root.querySelector('[data-browser-local-list]');
-    const status = root.querySelector('[data-browser-local-status]');
-    const rows = (await read('projects')).sort((a,b) => b.updated - a.updated);
-    async function open(entry, file) {
-      const name = entry ? entry.name : root.querySelector('[name="browser-project-name"]').value.trim() || 'Untitled design';
-      const model = root.querySelector('[name="browser-project-model"]').value;
-      const buffer = entry ? (await read('projects', entry.id)) : null;
-      if (entry && (!buffer || buffer.version !== entry.version)) throw Error('This browser copy changed. Reload the Dashboard to open its latest version.');
-      const bytes = file || buffer?.blob;
-      const result = await api('/api/browser-projects/open', {method:'POST',
-        headers:{'Content-Type':bytes?'application/octet-stream':'application/json'},
-        body:bytes || JSON.stringify({name,model})});
-      const {projectId,href,name:openedName} = await result.json();
-      if (!/^[a-f0-9-]{36}$/i.test(projectId) || href !== '/p/'+projectId+'/design/?mode=edit') throw Error('Studio returned an invalid project address.');
-      try {
-        await change(['sessions'], tx => tx.objectStore('sessions').put({id:projectId,localId:entry?.id || crypto.randomUUID(),version:entry?.version || 0,name:openedName||name}));
-      } catch (error) {
-        await api('/p/'+projectId+'/api/browser-projects/close',{method:'POST'}).catch(() => {});
-        throw error;
-      }
-      location.assign(href);
-    }
-    bindAction(root.querySelector('[data-browser-local-new]'),status,() => open(null));
-    const picker=root.querySelector('[data-browser-local-file]'),importButton=root.querySelector('[data-browser-local-import]');
-    picker.addEventListener('change',()=>{importButton.disabled=!picker.files.length;});
-    bindAction(importButton,status,()=>{
-      const [file]=picker.files;
-      if(!file||!file.size)throw Error('Choose a Studio project file.');
-      if(file.size>4*1024*1024)throw Error('Choose a smaller editable file or open it in Windows Studio.');
-      return open(null,file);
+    const {mountProjectDesk,openProjectPanel}=await import('/guide/projects-dashboard.mjs');
+    const mount=root.querySelector('[data-project-desk]');
+    const cloud=mount.dataset.cloudEnabled==='true',cloudRows=JSON.parse(mount.dataset.cloudRows),guestRow=JSON.parse(mount.dataset.guestRow);
+    const create=root.querySelector('#desk-create'),importer=root.querySelector('#desk-import');
+    let destination='local',replaceId;
+    const desk=mountProjectDesk(root,{
+      delivery:'hosted',
+      create(place){destination=place;create.querySelector('[role=status]').textContent='';openProjectPanel('project-new',place==='cloud'?'New cloud project':'New browser project');},
+      import(place){showImport(place);},
+      footer:[{label:'Workspace settings',run:()=>openProjectPanel('project-settings')},...(mount.dataset.admin==='true'?[{label:'Administration',href:'/admin/accounts'}]:[]),{label:'User guide',href:'/guide/'}]
     });
-    if (!rows.length) list.append(element('p','No projects saved in this browser yet.'));
-    for (const row of rows) {
-      const item = element('article','');
-      const title = element('h3',row.name);
-      const date = element('p','Saved ' + new Date(row.updated).toLocaleString());
-      const button = element('button','Open local copy');
-      button.type = 'button';
-      bindAction(button,status,() => open(row));
-      item.append(title,date,button);
-      list.append(item);
+    function showImport(place,row){
+      destination=place;replaceId=row?.id;importer.reset();importer.querySelector('[role=status]').textContent='';
+      importer.querySelector('button').textContent=row?'Update cloud project':'Open project file';
+      openProjectPanel('project-import',row?'Update '+row.name:place==='cloud'?'Import to cloud':'Open project file in this browser');
     }
+    async function openBrowser(entry,{name,model,file}={}){
+      await database;
+      const snapshot=entry?await read('projects',entry.id):null;
+      if(entry&&(!snapshot||snapshot.version!==entry.version))throw Error('This browser copy changed. Reload Projects and open the latest version.');
+      const bytes=file||snapshot?.blob;
+      const response=await api('/api/browser-projects/open',{method:'POST',headers:{'Content-Type':bytes?'application/octet-stream':'application/json'},body:bytes||JSON.stringify({name,model})});
+      const opened=await response.json(),id=opened.projectId;
+      if(!/^[a-f0-9-]{36}$/i.test(id)||opened.href!=='/p/'+id+'/design/?mode=edit')throw Error('Invalid temporary editor address.');
+      try{
+        await change(['sessions'],tx=>tx.objectStore('sessions').put({id,localId:entry?.id||crypto.randomUUID(),version:entry?.version||0,name:opened.name||name}));
+      }catch(e){await api('/p/'+id+'/api/browser-projects/close',{method:'POST'}).catch(()=>{});throw e;}
+      location.assign(opened.href);
+    }
+    async function upload(url,file){
+      const result=await (await api(url,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file})).json();
+      const target=new URL(result.url,location.origin);
+      if(target.origin!==location.origin||!/^\/p\/[a-f0-9-]{36}\//i.test(target.pathname))throw Error('Invalid project address.');
+      location.assign(target.href);
+    }
+    const browserCopy=async entry=>{
+      const saved=await read('projects',entry.id);
+      if(!saved?.blob)throw Error('This browser project is unavailable. Reopen Projects.');
+      return saved.blob;
+    };
+    async function download(entry){
+      const blob=await browserCopy(entry),link=document.createElement('a'),url=URL.createObjectURL(blob);
+      link.download=(entry.name||'Project').replace(/[^\p{L}\p{N} ._-]+/gu,'_')+'.studio';link.href=url;link.click();
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+    }
+    const guestProjects=guestRow?[{
+      id:guestRow.id,name:guestRow.name,detail:'Temporary guest project',
+      open:{label:'Open design',href:'/p/'+guestRow.id+'/design/?mode=edit'},
+      more:[{label:'Download project file',href:'/p/'+guestRow.id+'/api/storage/export',download:'Studio-project.studio'}]
+    }]:[];
+    async function loadLocal(){
+      const entries=(await read('projects')).sort((a,b)=>b.updated-a.updated);
+      desk.set('local',{available:true,rows:entries.map(entry=>({
+        id:entry.id,name:entry.name,detail:'Saved '+new Date(entry.updated).toLocaleString(),
+        open:{label:'Open design',run:()=>openBrowser(entry)},
+        more:[{label:'Download project file',run:()=>download(entry)},...(cloud?[{label:'Save a cloud copy',run:async()=>upload('/api/storage/import',await browserCopy(entry))}]:[])]
+      })).concat(guestProjects)});
+    }
+    const cloudProject=row=>{
+      const base='/p/'+encodeURIComponent(row.id);
+      return {id:row.id,name:row.name,open:{label:'Open design',href:base+'/design/?mode=edit'},
+        more:[{label:'Open budget',href:base+'/'},{label:'Open viewer',href:base+'/design/'},{label:'Download project file',href:base+'/api/storage/export',download:row.name+'.studio'},
+        {label:'Keep a browser copy',run:async()=>{
+          const r=await api(base+'/api/storage/export');if(!/application\/octet-stream/i.test(r.headers.get('content-type')||''))throw Error('Studio could not export an editable file.');
+          const blob=await r.blob();if(!blob.size)throw Error('The exported project was empty.');
+          await change(['projects'],tx=>tx.objectStore('projects').add({id:crypto.randomUUID(),name:row.name,version:1,updated:Date.now(),blob}));
+          await loadLocal();await desk.choose('local');desk.message('Saved an independent browser copy of '+row.name+'.');
+        }},{label:'Update from project file',run:()=>showImport('cloud',row)}]};
+    };
+    desk.set('cloud',cloud?{available:true,rows:cloudRows.map(cloudProject)}:{available:false,rows:[],hint:'Cloud projects are shared between your signed-in Studio and paired computers.',empty:mount.dataset.guest==='true'?'Sign in to view your cloud projects.':'Cloud storage is off for this account.',action:mount.dataset.guest==='true'?{label:'Sign in',href:'/login'}:{label:'Storage settings',href:'/storage'}});
+    function submit(form,handler){
+      form.addEventListener('submit',async event=>{
+        event.preventDefault();const button=form.querySelector('button[type=submit]'),status=form.querySelector('[role=status]');
+        if(button.disabled)return;button.disabled=true;status.textContent='Opening project…';
+        try{await handler();}catch(e){status.textContent=e.message||'Studio could not open the project.';}finally{button.disabled=false;}
+      });
+    }
+    submit(create,async()=>{
+      if(destination==='cloud'){
+        create.action='/projects';create.method='post';HTMLFormElement.prototype.submit.call(create);return;
+      }
+      await openBrowser(null,{name:create.elements.name.value.trim(),model:create.elements.model.value});
+    });
+    submit(importer,async()=>{
+      const {projectUpload}=await import('/hosted/project-import.mjs');
+      const file=await projectUpload(importer.elements.project.files[0]);
+      if(destination==='cloud')await upload(replaceId?'/p/'+encodeURIComponent(replaceId)+'/api/storage/update':'/api/storage/import',file);
+      else await openBrowser(null,{file});
+    });
+    try{await loadLocal();}
+    catch(error){
+      desk.set('local',{available:false,rows:guestProjects,hint:'This browser could not save local copies. You can still download an editable project file.',
+        empty:error.message||'Local storage is unavailable in this browser.'});
+    }
+    window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
     return;
   }
   const bar = document.querySelector('[data-browser-local-bar]');
@@ -135,6 +194,10 @@ async function install(root) {
     try { await api('/p/'+project+'/api/browser-projects/close',{method:'POST'}); }
     catch { status.textContent = 'Saved to this browser. The temporary editor will expire automatically. Return to the Project Dashboard to reopen your copy.'; return; }
     await change(['sessions'],tx => tx.objectStore('sessions').delete(project));
+    try{
+      const active=sessionStorage.getItem('studio.active-hosted-project');
+      if(active==='/p/'+project+'/'||active==='/p/'+project)sessionStorage.removeItem('studio.active-hosted-project');
+    }catch{}
     location.assign('/projects');
   });
 }
