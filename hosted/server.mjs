@@ -1,6 +1,6 @@
 import {browserLocalDashboard,browserLocalEditor} from './browser-local-page.mjs';
 import {createServer} from 'node:http';
-import {createHash,randomUUID} from 'node:crypto';
+import {createHash,randomUUID,timingSafeEqual} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {createReadStream,existsSync,mkdirSync,readFileSync,statSync} from 'node:fs';
 import {isAbsolute,join,resolve,relative,sep} from 'node:path';
@@ -10,7 +10,7 @@ import {pipeline} from 'node:stream/promises';
 import {pathToFileURL} from 'node:url';
 import {openAccounts,Problem} from './accounts.mjs';
 import {publicRuntime,projectServices,permitted,browserAsset,checkSpace} from './runtime.mjs';
-import {signIn,projects,failure,landing,guestProjects,guestBanner,storagePage,adminPage,modelSettingsPage} from './pages.mjs';
+import {signIn,projects,failure,landing,guestProjects,guestBanner,storagePage,adminPage,modelSettingsPage,operatorModelsPage} from './pages.mjs';
 import {deviceRoutes} from './device-routes.mjs';
 import {firstAdminPath,firstAdminSetup} from './first-admin.mjs';
 import {projectStorage} from './project-storage.mjs';
@@ -131,7 +131,7 @@ if(standaloneCatalogue&&assemblyLibrary&&existsSync(libraryJournalFile)){
   });
 }
 const commit=process.env.RENDER_GIT_COMMIT;
-const health=JSON.stringify({status:'ok',gateway:'2026-12-10.admin.1',studioRelease:releaseInfo.studioRelease,
+const health=JSON.stringify({status:'ok',gateway:'2026-12-10.ai.1',studioRelease:releaseInfo.studioRelease,
   ...(/^[a-f0-9]{7,64}$/i.test(commit||'')?{gitCommit:commit}:{})});
 let trafficGate;
 if(process.env.STUDIO_TRAFFIC_MODULE){
@@ -163,10 +163,21 @@ if(existsSync(adapterFile)){
   const key=process.env.STUDIO_PROVIDER_VAULT_KEY;
   if(key&&!/^[a-f0-9]{64}$/i.test(key))throw Error('Set a 32-byte hosted provider vault key in hexadecimal.');
   const operatorKey=process.env.STUDIO_OPERATOR_OPENAI_API_KEY;
-  const operator=operatorKey?{key:operatorKey,model:process.env.STUDIO_OPERATOR_MODEL||'gpt-5-mini',
-    limit:{account:Number(process.env.STUDIO_OPERATOR_ACCOUNT_READINGS||10),total:Number(process.env.STUDIO_OPERATOR_TOTAL_READINGS||100)}}:null;
-  providers=await hostedProviders({accounts,adapter:await import(pathToFileURL(adapterFile)),readBody,masterKey:key&&Buffer.from(key,'hex'),operator});
+  const operator=operatorKey?{key:operatorKey,model:process.env.STUDIO_OPERATOR_MODEL||'gpt-5-mini'}:null;
+  const limit={account:Number(process.env.STUDIO_OPERATOR_ACCOUNT_READINGS||10),total:Number(process.env.STUDIO_OPERATOR_TOTAL_READINGS||100)};
+  providers=await hostedProviders({accounts,adapter:await import(pathToFileURL(adapterFile)),readBody,
+    masterKey:key&&Buffer.from(key,'hex'),operator,limit});
 }
+function providerSetup(setting){
+  if(!setting)return null;
+  try{
+    const {sha256,expires}=JSON.parse(setting);
+    if(/^[a-f0-9]{64}$/.test(sha256||'')&&Number.isSafeInteger(expires)&&expires<=Date.now()+2*60*60*1000)
+      return {sha256,expires,hash:Buffer.from(sha256,'hex')};
+  }catch{}
+  return null;
+}
+const operatorSetup=providerSetup(process.env.STUDIO_OPERATOR_PROVIDER_SETUP);
 const publicPolicy="default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 let sweeping=false;
 async function sweep(){
@@ -257,6 +268,22 @@ const server=createServer(async(req,res)=>{
     const cookie=(value,age,name=cookies)=>name+'='+value+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+age+(secure?'; Secure':'');
     if(trafficGate&&await trafficGate(req,res))return;
     if(deviceRequest){await handleDevice({request:req,url:u,reply});return;}
+    if(u.pathname==='/api/admin/ai-bootstrap'){
+      if(method!=='POST'||!operatorSetup||!providers||
+        authority.origin!==(local?origin.origin:'https://studio.oneregeneration.life'))
+        throw new Problem(404,'Studio AI setup is unavailable.');
+      const proof=/^Bearer ([a-zA-Z0-9_-]{43})$/.exec(req.headers.authorization||'')?.[1];
+      if(!proof||Date.now()>=operatorSetup.expires||
+        !timingSafeEqual(operatorSetup.hash,createHash('sha256').update(proof).digest()))
+        throw new Problem(403,'Studio AI setup is unavailable.');
+      if(req.headers['content-type']!=='application/json')throw new Problem(415,'Use the private Studio AI setup.');
+      let input;
+      try{input=JSON.parse(await readBody(req,4096));}
+      catch(error){if(error.status)throw error;throw new Problem(400,'Enter a provider and model.');}
+      const {route,code,model}=input||{};
+      const result=await providers.bootstrapOperator(operatorSetup.sha256,operatorSetup.expires,{route,code,model});
+      return reply(200,'application/json',JSON.stringify(result));
+    }
     if(u.pathname==='/download/windows'&&reading){
       if(releaseLink)return redirect(releaseLink.href);
       if(!zip)throw new Problem(404,'The Windows download is unavailable.');
@@ -364,18 +391,32 @@ const server=createServer(async(req,res)=>{
     if(u.pathname==='/api/account'&&reading)
       return reply(200,'application/json',JSON.stringify({signedIn:Boolean(account),cloud:roles.cloud,admin:roles.admin}));
     if(u.pathname==='/storage'&&reading)
-      return account?hostedPage(200,storagePage(roles,Boolean(info),{available:providers?.available(account,'openai')},{list:accounts.devices.list(account)})):redirect('/login');
-    if(u.pathname==='/storage/models'&&providers&&account){
-      if(!providers.available(account,'openai'))throw new Problem(403,'Your Studio administrator can enable personal connections.');
-      let status='';
+      return account?hostedPage(200,storagePage(roles,Boolean(info),{available:providers?.offering(account,'openai')},{list:accounts.devices.list(account)})):redirect('/login');
+    if(u.pathname==='/storage/models'||u.pathname==='/admin/ai'){
+      if(!account)return redirect('/login');
+      const shared=u.pathname==='/admin/ai';
+      if(shared&&!roles.admin)throw new Problem(403,'Administrator access required.');
+      if(!providers||!shared&&!providers.offering(account,'openai'))
+        throw new Problem(503,'AI connection settings are temporarily unavailable.');
+      const current=()=>accounts.user(session)===account;
+      let status='',error='',http=200;
       if(!reading){
         if(method!=='POST')throw new Problem(405,'Use the model settings form.');
         const input=await form();
-        if(accounts.user(session)!==account)throw new Problem(403,'Sign in again to manage your connection.');
-        status=(await providers.settings(account,input)).status;
+        if(!current())throw new Problem(403,'Sign in again to manage your connection.');
+        try{
+          const result=await (shared?providers.operatorSettings(account,input,current):providers.settings(account,input,current));
+          status=result.status;
+        }catch(failure){
+          if(!failure.status)throw failure;
+          error=failure.message;http=failure.status;
+        }
       }
+      if(!current()||shared&&!accounts.access(account).admin)throw new Problem(403,'Connection settings access changed.');
+      if(shared)return hostedPage(http,operatorModelsPage(providers.operatorStatus(),status,error));
       const models=await Promise.all(['openai','anthropic'].map(route=>providers.settings(account,{route,action:'status'})));
-      return hostedPage(200,modelSettingsPage(models,status));
+      const managed=providers.offering(account,'managed')?await providers.settings(account,{route:'managed',action:'status'}):null;
+      return hostedPage(http,modelSettingsPage(models,status,error,managed,roles.admin));
     }
     if(u.pathname==='/storage/device'&&method==='POST'){
       if(!account||!roles.cloud)throw new Problem(403,'Cloud storage is required to connect a device.');
@@ -384,7 +425,7 @@ const server=createServer(async(req,res)=>{
       if(action==='issue'){
         const pairing=accounts.devices.issue(account);
         if(!pairing)throw new Problem(403,'Cloud storage access changed.');
-        return hostedPage(200,storagePage(roles,Boolean(info),{available:providers?.available(account,'openai')},{list:accounts.devices.list(account),pairing}));
+        return hostedPage(200,storagePage(roles,Boolean(info),{available:providers?.offering(account,'openai')},{list:accounts.devices.list(account),pairing}));
       }
       if(action!=='revoke'||!accounts.devices.revoke(account,id))throw new Problem(404,'Device unavailable.');
       return redirect('/storage');
@@ -411,7 +452,7 @@ const server=createServer(async(req,res)=>{
         const {action,target,email,cloud,confirmation}=await form(),actor=accounts.user(session);
         if(action==='invite')return reply(200,'text/html; charset=utf-8',adminPage(accounts.adminAccounts(actor),accounts.adminInvite(actor)));
         if(action==='add')return hostedPage(200,adminPage(accounts.adminAccounts(actor),accounts.addAccount(actor,email,cloud==='yes')));
-        const aiAction=/^(personal|operator)-(on|off)$/.exec(action||'');
+        const aiAction=/^(operator)-(on|off)$/.exec(action||'');
         if(aiAction)accounts.changeAiAccess(actor,target,aiAction[1],aiAction[2]==='on');
         else if(action==='remove')accounts.removeSignIn(actor,target,confirmation,owner=>writing.has(owner));
         else accounts.changeAccess(actor,target,action);
@@ -615,7 +656,7 @@ const server=createServer(async(req,res)=>{
       if(!req.headers['content-type']?.startsWith('application/json'))throw new Problem(415,'Use the connection form.');
       let input;try{input=JSON.parse(await readBody(req,4096));}catch(error){if(error.status)throw error;throw new Problem(400,'Invalid model connection request.');}
       if(accounts.user(session)!==account)throw new Problem(403,'Sign in again to manage your connection.');
-      return reply(200,'application/json',JSON.stringify(await providers.settings(account,input)));
+      return reply(200,'application/json',JSON.stringify(await providers.settings(account,input,()=>accounts.user(session)===account)));
     }
     if(!permitted(path,method))throw new Problem(404,'This operation is unavailable in the hosted edition.');
     let body,providerRoute;
@@ -629,7 +670,7 @@ const server=createServer(async(req,res)=>{
         let turn;try{turn=JSON.parse(body);}catch{throw new Problem(400,'Invalid project message.');}
         if(!turn||typeof turn!=='object'||Array.isArray(turn))throw new Problem(400,'Invalid project message.');
         if(turn.reader&&turn.reader!=='offline'){
-          if(!account||!providers?.available(account,turn.reader))throw new Problem(403,'This Studio account does not have access to that Designer reader.');
+          if(!account||!providers?.offering(account,turn.reader))throw new Problem(403,'This Studio account does not have access to that Designer reader.');
           providerRoute=turn.reader;
         }else if(turn.research)throw new Problem(400,'Web research needs a connected reader.');
         turn.reader=providerRoute||'offline';turn.research=Boolean(providerRoute&&providerRoute!=='managed'&&turn.research);body=Buffer.from(JSON.stringify(turn));
@@ -668,7 +709,7 @@ const server=createServer(async(req,res)=>{
       if(!isApi&&/(javascript|text\/html|text\/css)/i.test(type)){
         const scope=accounts.draftScope(project.guest&&!project.browserTemporary?guestSession:session);
         let bytes=browserAsset(path,type,Buffer.from(await answer.arrayBuffer()),project.id,scope,{
-          personal:Boolean(providers?.available(account,'openai')),operator:Boolean(providers?.available(account,'managed'))
+          personal:Boolean(providers?.offering(account,'openai')),operator:Boolean(providers?.offering(account,'managed'))
         });
         if(project.browserTemporary&&/text\/html/i.test(type)){
           bytes=browserLocalEditor(bytes.toString(),account,project.id);

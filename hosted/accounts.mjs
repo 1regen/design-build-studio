@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'no
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import {openCloudDevices} from './cloud-devices.mjs';
-import {openProviderVault} from './provider-vault.mjs';
+import {openOperatorProviderVault,openProviderVault} from './provider-vault.mjs';
 
 const derive = promisify(scrypt);
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -90,9 +90,9 @@ export function openAccounts(dir) {
   function guestInfo(user){return sql('SELECT until FROM guests WHERE owner=?').get(user);}
   const devices=openCloudDevices({db,transaction,canUseCloud:owner=>{const a=access(owner);return a.cloud&&!a.disabled&&!retired(owner);}});
   function aiAccess(owner){
-    const row=owner&&sql('SELECT personal,operator FROM account_ai_access WHERE owner=?').get(owner);
-    const enabled=owner&&!access(owner).disabled&&!retired(owner);
-    return {personal:Boolean(enabled&&row?.personal),operator:Boolean(enabled&&row?.operator)};
+    const enabled=Boolean(owner&&sql('SELECT 1 FROM users WHERE id=?').get(owner)&&!guestInfo(owner)&&!access(owner).disabled&&!retired(owner));
+    const row=enabled&&sql('SELECT operator FROM account_ai_access WHERE owner=?').get(owner);
+    return {personal:enabled,operator:Boolean(row?.operator)};
   }
   function checkProjectCapacity(){
     if(sql('SELECT count(*) AS n FROM projects').get().n>=256)
@@ -105,6 +105,18 @@ export function openAccounts(dir) {
   return {
     guestInfo, access, devices, aiAccess,
     providerVault(masterKey){return openProviderVault({db,masterKey,canConnect:owner=>aiAccess(owner).personal});},
+    operatorProviderVault(masterKey){return openOperatorProviderVault({db,masterKey});},
+    canBootstrapProvider(proofHash){
+      return Boolean(sql('SELECT 1 FROM account_access WHERE admin=1 AND disabled=0').get()&&
+        !sql('SELECT 1 FROM imported_invites WHERE hash=?').get('ai-provider:'+proofHash));
+    },
+    saveBootstrappedProvider(proofHash,save){
+      return transaction(()=>{
+        if(!this.canBootstrapProvider(proofHash))throw new Problem(403,'Studio AI setup is unavailable.');
+        save();
+        sql('INSERT INTO imported_invites VALUES(?)').run('ai-provider:'+proofHash);
+      });
+    },
     operatorAllowance({account,total}){
       if(!Number.isSafeInteger(account)||!Number.isSafeInteger(total)||account<1||total<account||total>5000)throw Error('Choose bounded Studio AI reading allowances.');
       return {use(owner){transaction(()=>{
