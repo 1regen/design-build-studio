@@ -188,6 +188,24 @@ export function openAccounts(dir) {
         return code;
       });
     },
+    operatorFirstAdminStatus(actor,email,proofHash){
+      const target=sql('SELECT id FROM users WHERE login=?').get(email)?.id;
+      const current=access(target);
+      if(current.admin&&!current.disabled)return actor===target?'active':actor?'switch':'sign-in';
+      if(sql('SELECT 1 FROM account_access WHERE admin=1').get()||
+        sql('SELECT 1 FROM imported_invites WHERE hash=?').get('first-admin:'+proofHash))return 'closed';
+      if(sql('SELECT 1 FROM first_admin_invite WHERE until>?').get(Date.now()))return 'pending';
+      if(!actor)return 'sign-in';
+      return actor===target&&!current.disabled&&!guestInfo(actor)&&!retired(actor)?'confirm':'switch';
+    },
+    redeemOperatorFirstAdmin(actor,email,proofHash,expires){
+      transaction(()=>{
+        if(Date.now()>=expires||this.operatorFirstAdminStatus(actor,email,proofHash)!=='confirm')
+          throw new Problem(403,'This account cannot activate the private setup. Reopen the setup page.');
+        grantFirstAdmin(actor);
+        sql('INSERT INTO imported_invites VALUES(?)').run('first-admin:'+proofHash);
+      });
+    },
     redeemFirstAdmin(actor,code){
       transaction(()=>{
         const row=actor&&sql('SELECT login FROM users WHERE id=?').get(actor);

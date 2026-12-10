@@ -12,6 +12,7 @@ import {openAccounts,Problem} from './accounts.mjs';
 import {publicRuntime,projectServices,permitted,browserAsset,checkSpace} from './runtime.mjs';
 import {signIn,projects,failure,landing,guestProjects,guestBanner,storagePage,adminPage,modelSettingsPage} from './pages.mjs';
 import {deviceRoutes} from './device-routes.mjs';
+import {firstAdminPath,firstAdminSetup} from './first-admin.mjs';
 import {projectStorage} from './project-storage.mjs';
 import {hostedProviders} from './provider-bridge.mjs';
 import {openBrowserProject,requireReopenable} from './browser-projects.mjs';
@@ -33,6 +34,8 @@ const inside=(a,b)=>{const r=relative(resolve(a),resolve(b));return r===''||(!is
 if(inside(root,data)||inside(data,root))throw Error('Keep hosted data and public application files in separate directories.');
 publicRuntime(root);mkdirSync(data,{recursive:true,mode:0o700});
 const accounts=openAccounts(data);
+const adminSetup=firstAdminSetup(process.env.STUDIO_FIRST_ADMIN_SETUP,{accounts,local,
+  origin:local?origin.origin:'https://studio.oneregeneration.life'});
 let providers;
 const services=projectServices(root,data,project=>providers?.register(project));
 accounts.bootstrap(process.env.STUDIO_INITIAL_INVITE_HASHES);
@@ -128,7 +131,7 @@ if(standaloneCatalogue&&assemblyLibrary&&existsSync(libraryJournalFile)){
   });
 }
 const commit=process.env.RENDER_GIT_COMMIT;
-const health=JSON.stringify({status:'ok',gateway:'2026-12-08.storage.3',studioRelease:releaseInfo.studioRelease,
+const health=JSON.stringify({status:'ok',gateway:'2026-12-10.admin.1',studioRelease:releaseInfo.studioRelease,
   ...(/^[a-f0-9]{7,64}$/i.test(commit||'')?{gitCommit:commit}:{})});
 let trafficGate;
 if(process.env.STUDIO_TRAFFIC_MODULE){
@@ -141,7 +144,7 @@ const zip=process.env.STUDIO_WINDOWS_ZIP;
 const releaseLink=process.env.STUDIO_DOWNLOAD_URL ? new URL(process.env.STUDIO_DOWNLOAD_URL) : null;
 if(releaseLink&&(releaseLink.protocol!=='https:'||releaseLink.hostname!=='github.com'||releaseLink.port||releaseLink.username||releaseLink.password||releaseLink.search||releaseLink.hash||!/^\/[\w.-]+\/[\w.-]+\/releases\/download\/[\w.-]+\/[\w.-]+\.zip$/i.test(releaseLink.pathname)))throw Error('Choose the HTTPS URL of the pinned GitHub Release ZIP.');
 if(zip&&(!isAbsolute(zip)||!zip.toLowerCase().endsWith('.zip')||!statSync(zip).isFile()))throw Error('STUDIO_WINDOWS_ZIP must be an absolute path to the approved ZIP.');
-const publicFiles=new Map(['home.css','workspace.css','workspace.js','browser-local.js'].map(name=>['/hosted/'+name,{type:name.endsWith('css')?'text/css':'text/javascript',bytes:readFileSync(new URL(name,import.meta.url))}]));
+const publicFiles=new Map(['home.css','workspace.css','workspace.js','browser-local.js','first-admin.js'].map(name=>['/hosted/'+name,{type:name.endsWith('css')?'text/css':'text/javascript',bytes:readFileSync(new URL(name,import.meta.url))}]));
 for(const name of ['studio-shell.js','studio-shell.css']){
   const path=join(root,'studio','guide',name);
   if(existsSync(path))publicFiles.set('/guide/'+name,{type:name.endsWith('.css')?'text/css':'text/javascript',bytes:readFileSync(path)});
@@ -283,6 +286,11 @@ const server=createServer(async(req,res)=>{
     const info=guest&&accounts.guestInfo(guest);
     const download=Boolean(zip||releaseLink), roles=accounts.access(account);
     const form=async()=>{if(!req.headers['content-type']?.startsWith('application/x-www-form-urlencoded'))throw new Problem(415,'Use the account or project form.');return Object.fromEntries(new URLSearchParams((await readBody(req,8192)).toString()));};
+    if(u.pathname===firstAdminPath||u.pathname.startsWith(firstAdminPath+'/')){
+      if(!adminSetup)throw new Problem(404,'This private setup is unavailable.');
+      return await adminSetup.handle({req,u,authority,reading,account,readCookie,readBody,form,reply,redirect,hostedPage,
+        actor:()=>accounts.user(session)});
+    }
     if(u.pathname==='/'&&reading&&!account&&!info)return sharedHome?reply(200,'text/html; charset=utf-8',homePage(download,false,false,false)):hostedPage(200,landing(download));
     if(u.pathname==='/home'&&reading)return sharedHome?reply(200,'text/html; charset=utf-8',homePage(download,account,roles.cloud,Boolean(info))):hostedPage(200,landing(download));
     if(u.pathname==='/start'&&reading&&startPage){
@@ -304,24 +312,29 @@ const server=createServer(async(req,res)=>{
     const browserLease=id=>account&&accounts.browserProject(account,browserScope,id);
     if(['/login','/register'].includes(u.pathname)){
       const register=u.pathname==='/register';
+      const setup=u.searchParams.get('setup')==='administrator';
+      if(setup&&!adminSetup?.browser(authority,readCookie))return redirect(firstAdminPath);
       const separate=!register&&u.searchParams.get('separate')==='1';
       if(reading){
-        let html=signIn(register,'',Boolean(info),separate);
+        let html=signIn(register,'',Boolean(info),separate,setup);
         if(!account&&u.searchParams.has('signed-out'))html=html.replace('</head>','<script src="/hosted/browser-session.js" data-signed-out></script></head>');
         return hostedPage(200,html);
       }
       if(method!=='POST')throw new Problem(405,'Use the sign-in form.');
       try{
-        const claiming=info&&!separate;
-        const value=await accounts.authenticate(await form(),register,req.socket.remoteAddress||'',claiming?guestSession:null);
+        const claiming=info&&!separate&&!setup,fields=await form();
+        if(setup&&(account||!adminSetup.matchesEmail(fields.email)))
+          throw new Problem(403,account?'Sign out of the current Studio account before continuing.':'Use the email designated for this administrator setup.');
+        const value=await accounts.authenticate(setup?{email:fields.email,password:fields.password}:fields,
+          register,req.socket.remoteAddress||'',claiming?guestSession:null);
         if(session){
           if(account)accounts.endBrowserProjects(account,browserScope);
           accounts.logout(session);
         }
         const headers=[cookie(value,604800)];
         if(claiming)headers.push(cookie('',0,guestCookie));
-        return redirect('/projects',{'Set-Cookie':headers});
-      }catch(e){if(!e.status)throw e;return reply(e.status,'text/html; charset=utf-8',signIn(register,e.message,Boolean(info),separate));}
+        return redirect(setup?firstAdminPath:'/projects',{'Set-Cookie':headers});
+      }catch(e){if(!e.status)throw e;return reply(e.status,'text/html; charset=utf-8',signIn(register,e.message,Boolean(info),separate,setup));}
     }
     if(standaloneCatalogue&&(u.pathname==='/components'||u.pathname.startsWith('/components/'))){
       const owner=roles.cloud?account:null;
@@ -406,9 +419,12 @@ const server=createServer(async(req,res)=>{
       }
     }
     if(u.pathname==='/logout'&&method==='POST'){
+      const setup=adminSetup?.browser(authority,readCookie)&&req.headers['content-type']?.startsWith('application/x-www-form-urlencoded')&&
+        (await form()).continueSetup==='yes';
       if(account)accounts.endBrowserProjects(account,browserScope);
       accounts.logout(session);await sweep();
-      return redirect('/login?signed-out=1',{'Set-Cookie':cookie('',0),'Clear-Site-Data':'"cache"'});
+      return redirect(setup?'/login?signed-out=1&setup=administrator':'/login?signed-out=1',
+        {'Set-Cookie':cookie('',0),'Clear-Site-Data':'"cache"'});
     }
     if(info&&(u.pathname==='/guest-project'||(!account&&['/','/projects'].includes(u.pathname)))&&reading)return hostedPage(200,guestProjects(accounts.list(guest)[0],info.until));
     if(!account&&!info){

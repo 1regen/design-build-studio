@@ -10,7 +10,8 @@ export function guestBanner(until){
 export function guestProjects(row,until){
   return page('Your guest project','<h1>Your guest project</h1>'+guestBanner(until)+'<p>Use this browser to return. Clearing its cookies removes your guest access.</p><article><h2>'+esc(row.name)+'</h2><nav><a class="action" href="/p/'+row.id+'/design/?mode=edit">Open design</a><a href="/p/'+row.id+'/">Budget</a><a href="/p/'+row.id+'/design/">Viewer</a><a href="/p/'+row.id+'/api/storage/export">Download editable file</a></nav></article>');
 }
-export function signIn(register=false,error='',guest=false,separate=false){
+export function signIn(register=false,error='',guest=false,separate=false,setup=false){
+  if(setup)return firstAdminSignIn(register,error);
   if(guest){
     const action=(register?'/register':'/login')+(separate?'?separate=1':'');
     const title=register?'Keep your project':separate?'Sign in separately':'Sign in and keep your project';
@@ -58,3 +59,34 @@ export function modelSettingsPage(models,status){
     }).join('')+'<nav><a href="/storage">Storage settings</a></nav>');
 }
 export function failure(message){return page('Studio', '<h1>Studio</h1><p role="alert">'+esc(message)+'</p><nav><a href="/">Open Studio</a><a href="/login">Sign in</a></nav>');}
+
+export function firstAdminPage(status,message=''){
+  const title='Studio administrator setup';
+  let body;
+  if(status==='link'){
+    body='<p role="status" data-first-admin-proof>Open the private setup link on this device.</p>';
+  }else if(status==='sign-in'){
+    body='<p>Sign in with the Studio account designated for this invitation.</p><p><a class="action" href="/login?setup=administrator">Sign in</a></p><p><a href="/register?setup=administrator">Create my Studio account</a></p>';
+  }else if(status==='active'){
+    body='<p>This account is already an administrator.</p><p><a class="action" href="/admin/accounts">Manage accounts</a></p>';
+  }else if(status==='confirm'){
+    body='<p>You are signed in to the account designated for this invitation.</p><form action="/setup/administrator/activate" method="post"><input type="hidden" name="confirm" value="activate"><button>Activate administrator</button></form>';
+  }else if(status==='switch'){
+    body='<p>'+esc(message)+'</p><form action="/logout" method="post"><input type="hidden" name="continueSetup" value="yes"><button>Sign out and switch account</button></form>';
+  }else{
+    body='<p role="status">'+esc(message)+'</p>';
+  }
+  return page(title,'<h1>'+title+'</h1>'+body+'<script src="/hosted/first-admin.js" defer></script>','home');
+}
+
+function firstAdminSignIn(register,error){
+  const title=register?'Create your Studio account':'Sign in to Studio';
+  const action=register?'/register':'/login';
+  const alternate=register?'/login':'/register';
+  return page(title,'<h1>'+title+'</h1><p>Use the email designated for this administrator setup.</p>'+
+    (error?'<p role="alert">'+esc(error)+'</p>':'')+'<form action="'+action+'?setup=administrator" method="post">'+
+    '<label>Email<input name="email" type="email" autocomplete="username" required></label>'+
+    '<label>Password<input name="password" type="password" autocomplete="'+(register?'new-password':'current-password')+'" '+(register?'minlength="12" ':'')+'required></label>'+
+    '<button>'+ (register?'Create account':'Sign in')+'</button></form>'+
+    '<p><a href="'+alternate+'?setup=administrator">'+ (register?'Sign in to an existing account':'Create an account')+'</a></p>','home');
+}
