@@ -156,7 +156,7 @@ if(standaloneCatalogue&&assemblyLibrary&&existsSync(libraryJournalFile)){
   });
 }
 const commit=process.env.RENDER_GIT_COMMIT;
-const health=JSON.stringify({status:'ok',gateway:'2026-12-10.workspace-web.3',studioRelease:releaseInfo.studioRelease,
+const health=JSON.stringify({status:'ok',gateway:'2026-12-11.budget-web.1',studioRelease:releaseInfo.studioRelease,
   ...(/^[a-f0-9]{7,64}$/i.test(commit||'')?{gitCommit:commit}:{})});
 let trafficGate;
 if(process.env.STUDIO_TRAFFIC_MODULE){

@@ -1,5 +1,5 @@
 const esc = value => String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const page = (title,body,module="dashboard") => '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+esc(title)+' · Design &amp; Build Studio</title><link rel="stylesheet" href="/hosted/home.css"></head><body data-studio-module="'+module+'"><main><header><span>Design &amp; Build Studio</span></header>'+body+'</main></body></html>';
+const page = (title,body,module="dashboard") => '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+esc(title)+' · Design &amp; Build Studio</title><link rel="stylesheet" href="/hosted/home.css"></head><body data-studio-module="'+module+'"><main><header class="hosted-title"><a href="/home">Design &amp; Build Studio</a></header>'+body+'</main></body></html>';
 export function landing(download){
   return page('Open Studio','<h1>Design &amp; Build Studio</h1><p>Explore a building, edit its parts and plan the cost.</p><form action="/guest" method="post"><label>Start with<select name="model"><option value="shed">Shed example and estimate</option><option value="custom">Blank project</option></select></label><button>Open Studio</button></form><p>Your guest project is private to this browser for seven days. Cloud storage is required to keep it online.</p><nav><a href="/login">Sign in</a><a href="/register">Create an account</a>'+(download?'<a href="/download/windows">Download Studio for Windows</a>':'')+'</nav>','home');
 }
@@ -27,7 +27,7 @@ export function projects(rows,hasDownload,roles={cloud:true},guestRow=null){
   const desk='<div data-project-desk data-cloud-enabled="'+Boolean(roles.cloud)+'" data-admin="'+Boolean(roles.admin)+'" data-guest="'+Boolean(roles.guest)+'" data-cloud-rows="'+esc(JSON.stringify(rows.map(({id,name})=>({id,name}))))+
     '" data-guest-row="'+esc(JSON.stringify(guestRow?{id:guestRow.id,name:guestRow.name}:null))+'"></div>';
   return page('Projects',desk+create+importer+account+'<p data-browser-local-status role="status"></p>')
-    .replace('<main><header><span>Design &amp; Build Studio</span></header>','<main class="projects-desk">')
+    .replace('<main>','<main class="projects-desk">')
     .replace('</head>','<link rel="stylesheet" href="/guide/projects-dashboard.css"></head>');
 }
 export function storagePage(roles,hasGuest,ai={},devices={}){

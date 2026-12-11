@@ -1,8 +1,8 @@
 {
-  "edition": "2026-12-10.workspace.3",
-  "sha256": "176818acd562633d0b2cc16807cb4b317e4e7054e45469b4efae8f15072ecaff",
-  "bytes": 732076146,
-  "download": "https://github.com/1regen/design-build-studio/releases/download/2026-12-10.workspace.3/Design-and-Build-Studio-2026-12-10.workspace.3-Windows-x64.zip",
+  "edition": "2026-12-11.budget.1",
+  "sha256": "655671983e47590408fff90a292a3a946fe7485d3a5c192129716fb869fda869",
+  "bytes": 732311927,
+  "download": "https://github.com/1regen/design-build-studio/releases/download/2026-12-11.budget.1/Design-and-Build-Studio-2026-12-11.budget.1-Windows-x64.zip",
   "publicContent": {
     "seed": "2b16d80759ed170ec03922e9565fe01e643c4293e97cb7aa858095b37099cccc",
     "inventory": "de8d254f152a891c10c9a656bd741fcef2e6a36e455af9d472668414c5ff6860",
