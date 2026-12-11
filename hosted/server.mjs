@@ -10,7 +10,7 @@ import {pipeline} from 'node:stream/promises';
 import {pathToFileURL} from 'node:url';
 import {openAccounts,Problem} from './accounts.mjs';
 import {publicRuntime,projectServices,permitted,browserAsset,checkSpace} from './runtime.mjs';
-import {signIn,projects,failure,landing,guestProjects,guestBanner,storagePage,adminPage,adminLibrariesPage,modelSettingsPage,operatorModelsPage} from './pages.mjs';
+import {esc,signIn,projects,failure,landing,guestProjects,projectFiles,guestStart,signedOutProjects,storagePage,adminPage,adminLibrariesPage,modelSettingsPage,operatorModelsPage} from './pages.mjs';
 import {deviceRoutes} from './device-routes.mjs';
 import {firstAdminPath,firstAdminSetup} from './first-admin.mjs';
 import {projectStorage} from './project-storage.mjs';
@@ -52,6 +52,9 @@ const portableReader=existsSync(join(readerFolder,'portable','manifest.json'))?
   (await import(pathToFileURL(join(readerFolder,'portable-assets.mjs')))).servePortableReader:null;
 const {guideAssets}=await import(pathToFileURL(join(root,'studio/guide/assets.mjs')));
 const {referenceAsset}=await import(pathToFileURL(join(root,'studio/guide/reference-assets.mjs')));
+const workbenchModule=join(root,'studio/guide/workbench-response.mjs');
+const workbenchResponseBody=existsSync(workbenchModule)?
+  (await import(pathToFileURL(workbenchModule))).workbenchResponseBody:(_path,asset)=>asset.body;
 const homePath=join(root,'studio','home.html');
 const sharedHome=existsSync(homePath)&&Object.hasOwn(guideAssets,'/guide/studio-home.css')?readFileSync(homePath,'utf8'):null;
 const startPath=join(root,'studio','start-project.html');
@@ -78,17 +81,18 @@ async function atlasAsset(path){
   }
   return Object.hasOwn(publicAtlas,path)?publicAtlas[path]:null;
 }
-function homePage(download,account,cloud,guest,admin){
+function homePage(download,account,cloud,guestProject,admin){
   if(!sharedHome)return landing(download);
   let html=sharedHome.replace('data-studio-delivery="windows"','data-studio-delivery="hosted"')
     .replace('https://studio.oneregeneration.life/login','/login');
-  if(account||guest){
-    let controls=account?'<a class="home-primary" href="/projects">Open Project Dashboard</a><a class="home-signin" href="/storage">Storage settings</a>':
-      '<a class="home-primary" href="/guest-project">Return to guest project</a><a class="home-signin" href="/login">Sign in</a>';
+  if(account||guestProject){
+    const resume=guestProject?'<a class="'+(account?'home-signin':'home-primary')+'" href="/p/'+
+      encodeURIComponent(guestProject.id)+'/design/?mode=edit">Resume '+esc(guestProject.name)+'</a>':'';
+    let controls=account?'<a class="home-primary" href="/projects">Projects</a><a class="home-signin" href="/storage">Storage settings</a>'+resume:
+      resume+'<a class="home-signin" href="/projects">All projects</a><a class="home-signin" href="/login">Sign in</a>';
     if(admin)controls+='<a class="home-signin" href="/admin/accounts">Administration</a>';
-    if(account&&guest)controls+='<a class="home-signin" href="/guest-project">Return to guest project</a>';
-    if(account&&!cloud&&!guest)controls+='<form action="/guest" method="post"><button class="home-primary">Open a temporary project</button></form>';
-    html=html.replace(/<div class="home-actions">[\s\S]*?<\/div>/,'<div class="home-actions">'+controls+'</div>')
+    if(account&&!cloud&&!guestProject)controls+='<form action="/guest" method="post"><button class="home-primary">Open a temporary project</button></form>';
+    html=html.replace(/<div class="home-actions">[\s\S]*?<\/div>/,()=>'<div class="home-actions">'+controls+'</div>')
       .replace(/<p class="home-account" data-hosted>[\s\S]*?<\/p>/,'');
   }
   if(!download)html=html.replace(/<a data-hosted href="\/download\/windows">[\s\S]*?<\/a>/,'');
@@ -156,7 +160,7 @@ if(standaloneCatalogue&&assemblyLibrary&&existsSync(libraryJournalFile)){
   });
 }
 const commit=process.env.RENDER_GIT_COMMIT;
-const health=JSON.stringify({status:'ok',gateway:'2026-12-11.budget-web.1',studioRelease:releaseInfo.studioRelease,
+const health=JSON.stringify({status:'ok',gateway:'2026-12-11.workspace-web.4',studioRelease:releaseInfo.studioRelease,
   ...(/^[a-f0-9]{7,64}$/i.test(commit||'')?{gitCommit:commit}:{})});
 let trafficGate;
 if(process.env.STUDIO_TRAFFIC_MODULE){
@@ -357,7 +361,7 @@ const server=createServer(async(req,res)=>{
     }
     if(reading&&u.pathname.startsWith('/assemblies/atlas/')){
       const entry=await atlasAsset(u.pathname);
-      if(entry)return reply(200,entry.mime,method==='HEAD'?'':entry.body);
+      if(entry)return reply(200,entry.mime,method==='HEAD'?'':workbenchResponseBody(u.pathname,entry,false));
     }
     const tokens=(req.headers.cookie||'').split(';').map(c=>c.trim());
     const readCookie=name=>tokens.find(c=>c.startsWith(name+'='))?.slice(name.length+1);
@@ -384,13 +388,10 @@ const server=createServer(async(req,res)=>{
       }
     }
     if(reading&&(u.pathname==='/'||u.pathname==='/home'))
-      return sharedHome?reply(200,'text/html; charset=utf-8',homePage(download,account,roles.cloud,Boolean(info),roles.admin)):hostedPage(200,landing(download));
+      return sharedHome?reply(200,'text/html; charset=utf-8',homePage(download,account,roles.cloud,info?accounts.list(guest)[0]:null,roles.admin)):hostedPage(200,landing(download));
     if(u.pathname==='/start'&&reading&&startPage){
       if(account&&roles.cloud||info&&accounts.guidedGuest(guest))return reply(200,'text/html; charset=utf-8',startPage);
-      const choice=info?'<p>You already have a temporary project. Keep or return to it before starting another.</p><a href="/guest-project">Return to guest project</a>':
-        '<p>Start a private temporary project. This browser can reopen it for seven days.</p><form method="post" action="/guest"><input type="hidden" name="next" value="start"><input type="hidden" name="model" value="custom"><button>Start a temporary project</button></form>';
-      return hostedPage(200,failure('')
-        .replace('<h1>Studio</h1><p role="alert"></p>','<h1>Start with a brief</h1>'+choice));
+      return hostedPage(200,guestStart(Boolean(info)));
     }
     if(u.pathname==='/guest'&&method==='POST'){
       const {model,next}=await form(),guided=next==='start'&&Boolean(startPage),dashboard=next==='projects';
@@ -559,9 +560,7 @@ const server=createServer(async(req,res)=>{
         browserLocalDashboard(projects([],download,{cloud:false,guest:true},row),'guest-browser'));
     }
     if(!account&&!info){
-      if(reading&&u.pathname==='/projects')return hostedPage(200,failure('').replace('<h1>Studio</h1><p role="alert"></p>',
-        '<h1>Project Dashboard</h1><p>Open your guest projects saved in this browser or sign in to see your account projects.</p>'+
-        '<form method="post" action="/guest"><input type="hidden" name="next" value="projects"><input type="hidden" name="model" value="custom"><button>Open guest Dashboard</button></form><p><a href="/login">Sign in to Studio</a></p>'));
+      if(reading&&u.pathname==='/projects')return hostedPage(200,signedOutProjects());
       throw new Problem(401,guestSession?'Your guest session has ended. Open Studio to start again, or sign in to reopen a project you kept.':'Use the original guest browser or sign in to open this project.');
     }
     if(u.pathname==='/api/browser-projects/open'&&method==='POST'){
@@ -691,7 +690,15 @@ const server=createServer(async(req,res)=>{
         await stageProject(join(folder,'project.sqlite'),file);
         checkSpace(data,id,false);
         if(accounts.user(session)!==account)throw new Problem(409,'Sign in again before importing.');
-        accounts.create(account,name.slice(0,100),file.project.model,id,file.project.id);
+        const existing=new Set(accounts.list(account).map(row=>row.name.toLocaleLowerCase()));
+        const label=name.slice(0,100);
+        let distinct=label,n=1;
+        while(existing.has(distinct.toLocaleLowerCase())){
+          const suffix=n===1?' · imported copy':' · imported copy '+n;
+          distinct=name.slice(0,100-suffix.length)+suffix;
+          n++;
+        }
+        accounts.create(account,distinct,file.project.model,id,file.project.id);
       }catch(e){
         for(const suffix of ['','-wal','-shm','-journal'])
           await unlink(join(folder,'project.sqlite'+suffix)).catch(error=>{if(error.code!=='ENOENT')throw error;});
@@ -709,6 +716,16 @@ const server=createServer(async(req,res)=>{
       accounts.user(browserSession)===browserActor&&browserLease(project.id) :
       accounts.user(project.guest?guestSession:session)===project.owner&&accounts.owned(project.owner,project.id);
     const path=scoped[2];
+    if(path==='/api/project-name'&&method==='POST'){
+      if(req.headers['content-type']!=='application/json')throw new Problem(415,'Use Rename project from Projects.');
+      let input;
+      try{input=JSON.parse(await readBody(req,4096));}
+      catch(error){if(error.status)throw error;throw new Problem(400,'Enter a project name.');}
+      if(!stillOwned())throw new Problem(403,'Project access changed.');
+      const name=accounts.rename(project.owner,project.id,input?.previous,input?.name);
+      services.rename(project.id,name);
+      return reply(200,'application/json',JSON.stringify({name}));
+    }
     if(path==='/api/browser-projects/close'&&method==='POST'&&project.browserTemporary){
       if(writing.has(project.owner))throw new Problem(409,'Wait until the current save finishes.');
       accounts.endBrowserProjects(browserActor,projectScope,project.id);await sweep();
@@ -820,11 +837,16 @@ const server=createServer(async(req,res)=>{
         let bytes=browserAsset(path,type,Buffer.from(await answer.arrayBuffer()),project.id,scope,{
           personal:Boolean(providers?.offering(account,'openai')),operator:Boolean(providers?.offering(account,'managed'))
         });
-        if(project.browserTemporary&&/text\/html/i.test(type)){
-          bytes=browserLocalEditor(bytes.toString(),account||'guest-browser',project.id);
+        if(/text\/html/i.test(type)){
+          const storage=project.browserTemporary?'browser':project.guest?'guest':'cloud';
+          bytes=bytes.toString().replace(/<body\b/i,tag=>tag+' data-studio-project-name="'+esc(project.name)+
+            '" data-studio-storage="'+storage+'"');
         }
-        if(project.guest&&!project.browserTemporary&&['/','/index.html','/design/','/design/index.html'].includes(path)){
-          bytes=bytes.toString().replace(/<body\b[^>]*>/i,tag=>tag+guestBanner(info.until));
+        if(/text\/html/i.test(type)&&['/','/index.html','/design/','/design/index.html'].includes(path)){
+          if(project.browserTemporary)
+            bytes=browserLocalEditor(bytes.toString(),account||'guest-browser',project.id);
+          else
+            bytes=bytes.toString().replace(/<body\b[^>]*>/i,tag=>tag+projectFiles(project.id,project.guest?info.until:null));
         }
         return reply(answer.status,type,/text\/html/i.test(type)?bytes.toString():bytes);
       }

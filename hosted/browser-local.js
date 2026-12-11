@@ -77,25 +77,38 @@ async function install(root) {
       delivery:'hosted',
       create(place){destination=place;create.querySelector('[role=status]').textContent='';openProjectPanel('project-new',place==='cloud'?'New cloud project':'New browser project');},
       import(place){showImport(place);},
-      footer:[{label:'Workspace settings',run:()=>openProjectPanel('project-settings')},...(mount.dataset.admin==='true'?[{label:'Administration',href:'/admin/accounts'}]:[]),{label:'User guide',href:'/guide/'}]
+      footer:[{label:'Account & app',run:()=>openProjectPanel('project-settings')},...(mount.dataset.admin==='true'?[{label:'Administration',href:'/admin/accounts'}]:[]),{label:'User guide',href:'/guide/'}]
     });
     function showImport(place,row){
       destination=place;replaceId=row?.id;importer.reset();importer.querySelector('[role=status]').textContent='';
       importer.querySelector('button').textContent=row?'Update cloud project':'Open project file';
       openProjectPanel('project-import',row?'Update '+row.name:place==='cloud'?'Import to cloud':'Open project file in this browser');
     }
-    async function openBrowser(entry,{name,model,file}={}){
+    async function openBrowser(entry,{name,model,file,destination='design'}={}){
       await database;
       const snapshot=entry?await read('projects',entry.id):null;
       if(entry&&(!snapshot||snapshot.version!==entry.version))throw Error('This browser copy changed. Reload Projects and open the latest version.');
       const bytes=file||snapshot?.blob;
-      const response=await api('/api/browser-projects/open',{method:'POST',headers:{'Content-Type':bytes?'application/octet-stream':'application/json'},body:bytes||JSON.stringify({name,model})});
+      const headers={'Content-Type':bytes?'application/octet-stream':'application/json'};
+      if(snapshot)headers['X-Studio-Project-Name']=encodeURIComponent(snapshot.name);
+      const response=await api('/api/browser-projects/open',{method:'POST',headers,body:bytes||JSON.stringify({name,model})});
       const opened=await response.json(),id=opened.projectId;
       if(!/^[a-f0-9-]{36}$/i.test(id)||opened.href!=='/p/'+id+'/design/?mode=edit')throw Error('Invalid temporary editor address.');
       try{
+        if(file){
+          const names=new Set((await read('projects')).map(row=>row.name.toLocaleLowerCase()));
+          const original=opened.name;
+          let distinct=original,n=1;
+          while(names.has(distinct.toLocaleLowerCase())){
+            const suffix=n===1?' · imported copy':' · imported copy '+n;
+            distinct=original.slice(0,100-suffix.length)+suffix;
+            n++;
+          }
+          if(distinct!==original)await renameRemote({id,name:original},distinct).then(savedName=>{opened.name=savedName;});
+        }
         await change(['sessions'],tx=>tx.objectStore('sessions').put({id,localId:entry?.id||crypto.randomUUID(),version:entry?.version||0,name:opened.name||name}));
       }catch(e){await api('/p/'+id+'/api/browser-projects/close',{method:'POST'}).catch(()=>{});throw e;}
-      location.assign(opened.href);
+      location.assign(destination==='estimate'?'/p/'+id+'/':opened.href);
     }
     async function upload(url,file){
       const result=await (await api(url,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file})).json();
@@ -113,23 +126,46 @@ async function install(root) {
       link.download=(entry.name||'Project').replace(/[^\p{L}\p{N} ._-]+/gu,'_')+'.studio';link.href=url;link.click();
       setTimeout(()=>URL.revokeObjectURL(url),60000);
     }
-    const guestProjects=guestRow?[{
+    async function renameRemote(row,name){
+      const response=await api('/p/'+encodeURIComponent(row.id)+'/api/project-name',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({previous:row.name,name})
+      });
+      row.name=(await response.json()).name;
+      return row.name;
+    }
+    const guestProjects=()=>guestRow?[{
       id:guestRow.id,name:guestRow.name,detail:'Temporary guest project',
-      open:{label:'Open design',href:'/p/'+guestRow.id+'/design/?mode=edit'},
+      open:{label:'Design',href:'/p/'+guestRow.id+'/design/?mode=edit'},
+      estimate:{label:'Estimate',href:'/p/'+guestRow.id+'/'},
+      rename:async name=>{await renameRemote(guestRow,name);await loadLocal();},
       more:[{label:'Download project file',href:'/p/'+guestRow.id+'/api/storage/export',download:'Studio-project.studio'}]
     }]:[];
     async function loadLocal(){
       const entries=(await read('projects')).sort((a,b)=>b.updated-a.updated);
       desk.set('local',{available:true,rows:entries.map(entry=>({
         id:entry.id,name:entry.name,detail:'Saved '+new Date(entry.updated).toLocaleString(),
-        open:{label:'Open design',run:()=>openBrowser(entry)},
+        open:{label:'Design',run:()=>openBrowser(entry)},
+        estimate:{label:'Estimate',run:()=>openBrowser(entry,{destination:'estimate'})},
+        rename:async name=>{
+          await change(['projects'],(tx,abort)=>{
+            const table=tx.objectStore('projects'), request=table.get(entry.id);
+            request.onsuccess=()=>{
+              const saved=request.result;
+              if(!saved||saved.version!==entry.version)return abort('This browser copy changed. Reopen Projects and try again.');
+              table.put({...saved,name,version:saved.version+1,updated:Date.now()});
+            };
+          });
+          await loadLocal();
+        },
         more:[{label:'Download project file',run:()=>download(entry)},...(cloud?[{label:'Save a cloud copy',run:async()=>upload('/api/storage/import',await browserCopy(entry))}]:[])]
-      })).concat(guestProjects)});
+      })).concat(guestProjects())});
     }
     const cloudProject=row=>{
       const base='/p/'+encodeURIComponent(row.id);
-      return {id:row.id,name:row.name,open:{label:'Open design',href:base+'/design/?mode=edit'},
-        more:[{label:'Open budget',href:base+'/'},{label:'Open viewer',href:base+'/design/'},{label:'Download project file',href:base+'/api/storage/export',download:row.name+'.studio'},
+      return {id:row.id,name:row.name,open:{label:'Design',href:base+'/design/?mode=edit'},
+        estimate:{label:'Estimate',href:base+'/'},
+        rename:async name=>{await renameRemote(row,name);showCloud();},
+        more:[{label:'Open viewer',href:base+'/design/'},{label:'Download project file',href:base+'/api/storage/export',download:row.name+'.studio'},
         {label:'Keep a browser copy',run:async()=>{
           const r=await api(base+'/api/storage/export');if(!/application\/octet-stream/i.test(r.headers.get('content-type')||''))throw Error('Studio could not export an editable file.');
           const blob=await r.blob();if(!blob.size)throw Error('The exported project was empty.');
@@ -137,7 +173,10 @@ async function install(root) {
           await loadLocal();await desk.choose('local');desk.message('Saved an independent browser copy of '+row.name+'.');
         }},{label:'Update from project file',run:()=>showImport('cloud',row)}]};
     };
-    desk.set('cloud',cloud?{available:true,rows:cloudRows.map(cloudProject)}:{available:false,rows:[],hint:'Cloud projects are shared between your signed-in Studio and paired computers.',empty:mount.dataset.guest==='true'?'Sign in to view your cloud projects.':'Cloud storage is off for this account.',action:mount.dataset.guest==='true'?{label:'Sign in',href:'/login'}:{label:'Storage settings',href:'/storage'}});
+    function showCloud(){
+      desk.set('cloud',cloud?{available:true,rows:cloudRows.map(cloudProject)}:{available:false,rows:[],hint:'Cloud projects are shared between your signed-in Studio and paired computers.',empty:mount.dataset.guest==='true'?'Sign in to view your cloud projects.':'Cloud storage is off for this account.',action:mount.dataset.guest==='true'?{label:'Sign in',href:'/login'}:{label:'Storage settings',href:'/storage'}});
+    }
+    showCloud();
     function submit(form,handler){
       form.addEventListener('submit',async event=>{
         event.preventDefault();const button=form.querySelector('button[type=submit]'),status=form.querySelector('[role=status]');
@@ -159,7 +198,7 @@ async function install(root) {
     });
     try{await loadLocal();}
     catch(error){
-      desk.set('local',{available:false,rows:guestProjects,hint:'This browser could not save local copies. You can still download an editable project file.',
+      desk.set('local',{available:false,rows:guestProjects(),hint:'This browser could not save local copies. You can still download an editable project file.',
         empty:error.message||'Local storage is unavailable in this browser.'});
     }
     window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});

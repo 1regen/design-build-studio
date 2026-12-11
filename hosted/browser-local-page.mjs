@@ -8,10 +8,11 @@ export function browserLocalDashboard(html, account) {
 
 export function browserLocalEditor(html, account, projectId) {
   if (!account || !/^[a-f0-9-]{36}$/i.test(projectId)) return html;
-  const banner = '<aside class="hosted-guest" aria-label="Browser-local project" data-browser-local-bar>' +
-    '<span>Temporary online editor</span><button type="button" disabled>Save to this browser and close</button>' +
-    ' <a href="/p/'+projectId+'/api/browser-projects/export" download>Download editable file</a>' +
-    ' <span role="status" data-browser-local-status></span></aside>';
+  const banner = '<div class="hosted-browser-actions" aria-label="Browser copy" data-studio-file-actions data-browser-local-bar>' +
+    '<button type="button" disabled>Save to browser &amp; close</button>' +
+    '<details class="hosted-project-files"><summary>Files</summary><div><a href="/p/'+projectId+
+    '/api/browser-projects/export" download>Download project file</a></div></details>'+
+    '<span role="status" data-browser-local-status></span></div>';
   return html.replace(/<body\b([^>]*)>/i, '<body$1 data-browser-account="'+escape(account)+'" data-browser-project="'+projectId+'">'+banner)
     .replace('</body>',script+'</body>');
 }

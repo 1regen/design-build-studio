@@ -75,6 +75,10 @@ export function projectServices(root,data,registerProvider) {
       svc.users++;
       try{return await run(await svc.ready);}finally{svc.users--;svc.touched=Date.now();}
     },
+    rename(id,name){
+      const service=active.get(id);
+      if(service?.child.connected)service.child.send({kind:'workspace-name',name},()=>{});
+    },
     async release(id){
       const service=active.get(id);
       if(!service)return true;

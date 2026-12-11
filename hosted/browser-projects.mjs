@@ -25,8 +25,13 @@ export async function openBrowserProject({req,account,session,accounts,data,read
     if(archive.kind!=='project'||archive.projects.length!==1||archive.library||archive.savedFolder||archive.projects[0].savedFolder)
       throw new Problem(400,'Choose a single editable project from the Project Dashboard.');
     ({name,file}=archive.projects[0]);model=file.project.model;source=file.project.id;
+    const preferred=req.headers['x-studio-project-name'];
+    if(typeof preferred==='string'){
+      try{name=decodeURIComponent(preferred);}
+      catch{throw new Problem(400,'Enter a valid project name.');}
+    }
   }else throw new Problem(415,'Use the browser project form or choose an editable Studio file.');
-  if(typeof name!=='string'||!name.trim()||name.trim().length>100||!['shed','custom'].includes(model))
+  if(typeof name!=='string'||!name.trim()||name.trim().length>100||/[\u0000-\u001f\u007f]/u.test(name)||!['shed','custom'].includes(model))
     throw new Problem(400,'Choose a project name of up to 100 characters and a supported starting model.');
   if(accounts.user(session)!==account)throw new Problem(403,'Sign in again to open a browser project.');
   checkSpace(data,'new',true,length);

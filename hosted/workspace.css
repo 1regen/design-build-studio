@@ -1,3 +1,26 @@
 #project-files,#copy-card,#copy-quote,.connection-setup,.reader-guidance .reader-info:empty{display:none!important}
 .hosted-guest{display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:.4rem 1rem;padding:.35rem .8rem;background:#e5eee5;color:#203e32;font: .875rem/1.4 system-ui,sans-serif}
 .hosted-guest a{color:#174c3c;font-weight:650}
+
+.hosted-browser-actions {display:inline-flex;align-items:center;flex-wrap:wrap;gap:.25rem .55rem;}
+.hosted-browser-actions button,.hosted-project-files summary {
+  border:1px solid #9eb0a2;background:#fff;color:#154633;border-radius:5px;
+  min-height:32px;box-sizing:border-box;padding:.25rem .55rem;font:inherit;cursor:pointer;
+}
+.hosted-browser-actions button:disabled {opacity:.6;cursor:default;}
+.hosted-project-files {position:relative;display:inline-block;color:#154633;font:inherit;}
+.hosted-project-files summary {display:list-item;}
+.hosted-project-files > div {
+  position:absolute;z-index:25;right:0;min-width:12rem;max-width:min(20rem,82vw);
+  display:grid;gap:.5rem;padding:.65rem;background:#fafaf6;border:1px solid #cbd6ca;border-radius:5px;
+}
+.hosted-project-files a {color:#154633;text-underline-offset:.16em;}
+.hosted-project-files small {font-size:.8em;}
+.hosted-browser-actions > [role="status"]:empty {display:none;}
+:is(.hosted-browser-actions button,.hosted-project-files summary,.hosted-project-files a):focus-visible {
+  outline:3px solid #975020;outline-offset:2px;
+}
+@media(max-width:560px){
+  .hosted-browser-actions button,.hosted-project-files summary {min-height:40px;}
+}
+

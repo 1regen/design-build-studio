@@ -402,6 +402,18 @@ export function openAccounts(dir) {
     logout(value){if(value)sql('DELETE FROM sessions WHERE hash=?').run(digest(value));},
     list(user){return sql('SELECT id,name,model FROM projects WHERE owner=? ORDER BY rowid DESC').all(user);},
     owned(user,id){return (guestInfo(user)||access(user).cloud)&&sql('SELECT p.id,name,model,owner,source FROM projects p LEFT JOIN project_sources s ON p.id=s.id WHERE owner=? AND p.id=?').get(user,id);},
+    rename(owner,id,previous,name){
+      if(typeof name!=='string'||!name.trim()||name.trim().length>100 || /[\u0000-\u001f\u007f]/u.test(name))
+        throw new Problem(400,'Enter a project name of up to 100 characters.');
+      const updated=name.trim();
+      const row=sql('SELECT name FROM projects WHERE id=? AND owner=?').get(id,owner);
+      if(!row)throw new Problem(404,'Project unavailable.');
+      if(row.name===updated)return updated;
+      if(row.name!==previous)throw new Problem(409,'The project was renamed in another tab. Reopen Projects and try again.');
+      if(!sql('UPDATE projects SET name=? WHERE id=? AND owner=? AND name=?').run(updated,id,owner,previous).changes)
+        throw new Problem(409,'The project was renamed in another tab. Reopen Projects and try again.');
+      return updated;
+    },
     create(user,name,model,id=randomUUID(),source=null,deviceDigest=null){
       if(guestInfo(user))throw new Problem(409,'Keep this project in an account to start another.');
       if(!access(user).cloud)throw new Problem(403,'Cloud storage is required to create a saved project.');
